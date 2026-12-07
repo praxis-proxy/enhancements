@@ -10,7 +10,7 @@ authors:
   - aslakknutsen
 graduation_criteria:
   - Service lifecycle capability (health / stop) shape agreed by stakeholders
-  - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders
+  - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders, including `admin.readiness: services`
   - Design of the unified build context agreed (replaces `RegisteredFilterFactory` variants; server-scoped vs per-pipeline state split)
   - Service factory registration integrated into `ServerComposition`
   - Public registration methods (`register`, `register_with_class`, `register_chain_binding*`) preserved or deprecated with a migration path
@@ -79,7 +79,7 @@ rules:
 | Concern | Mechanism |
 |---------|-----------|
 | Startup failure | `startup` policy: `fatal` (default) or `skip_if_unreferenced`; a service may also start `Degraded` |
-| Readiness | `readiness` policy: `gate` (`Degraded` fails `/ready`) or `advisory` |
+| Readiness | `readiness` policy: `gate` (`Degraded` fails `/ready` under `admin.readiness: services`) or `advisory` |
 | Config change | Factory classifies the change as `unchanged`, `in_place`, or `restart`; the default is `restart` |
 | Stop | Factory gets a stop context with its `stop_deadline` and reports progress, so the registry can tell a slow drain from a hung stop |
 | Validation | `--validate`/`--dump` resolve service names and types without constructing them; filters receive a reference that is bound at pipeline activation |
@@ -124,9 +124,9 @@ tenant isolation and does not need to.
   services are running and whether they are `Ready` or `Degraded`.
   The view is a generation-tagged snapshot; it holds no service
   handle and takes no lease.
-- Reflect `Degraded` in `/ready` for services whose policy gates
-  readiness, so a hard dependency fails readiness while a
-  drain-like service does not.
+- Reflect `Degraded` in `/ready` under the new `services` readiness
+  mode for services whose policy gates readiness, so a hard
+  dependency fails readiness while a drain-like service does not.
 - Extend `ServerComposition` and replace the accumulating
   `RegisteredFilterFactory` variants with a unified build context
   that carries `FilterRegistry`, `ServiceRegistry`, and future
@@ -337,6 +337,9 @@ pub struct Service<T: Send + Sync + 'static> {
 impl<T: Send + Sync + 'static> Service<T> {
     /// Default probe is Ready; default stop returns Stopped immediately.
     pub fn new(inner: Arc<T>) -> Self;
+    /// `probe` must be a cheap read of a snapshot the service keeps
+    /// current; it must not perform I/O. Probe-driven services own an
+    /// `ArcSwap<HealthSnapshot>` and update it from their loop.
     pub fn with_health<F>(self, probe: F) -> Self
     where F: Fn(&T) -> HealthSnapshot + Send + Sync + 'static;
     pub fn on_stop<F>(self, stop: F) -> Self
@@ -345,16 +348,20 @@ impl<T: Send + Sync + 'static> Service<T> {
 }
 
 pub(crate) struct ErasedService {
-    any: Arc<dyn Any + Send + Sync>, // downcast for get::<T>
+    any: Arc<dyn Any + Send + Sync>, // downcast when binding a reference
     probe: Arc<dyn Fn() -> HealthSnapshot + Send + Sync>,
     stop: Box<dyn Fn(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>,
     type_id: TypeId,
+    type_name: &'static str,
+    config: Value,         // for classify_change; never rendered
+    policy: ServicePolicy, // for /ready and admin
 }
 ```
 
-`erase` captures the instance in the probe and stop closures and
-stores the concrete `TypeId` for the type check in `get` and
-`reference`.
+`erase` captures the instance in the probe and stop closures. It
+retains the declared config for change classification, the resolved
+policy for readiness and admin, and the concrete `TypeId` and type
+name for reference binding.
 
 A domain type may have an inherent `close()` or `shutdown()` method,
 but the registry never reaches it through `ServiceHandle`. There is
@@ -376,10 +383,12 @@ pub enum StopOutcome {
 }
 ```
 
+Progress is any `progress()` call; the registry records the last one.
 A stop that reports progress within `stop_progress_grace` is treated
-as still draining and is extended once within the process shutdown
-budget. A stop with no progress is treated as hung, abandoned, and
-counted. A hung service never wedges process exit.
+as still draining and is extended once, up to the server's existing
+shutdown budget (`shutdown_timeout_secs`). A stop with no progress in
+that window is treated as hung, abandoned, and counted. A hung
+service never wedges process exit.
 
 #### Policy
 
@@ -390,6 +399,7 @@ and the operator can override them per instance.
 pub struct ServicePolicy {
     pub startup: StartupFailure,       // Fatal | SkipIfUnreferenced
     pub readiness: ReadinessImpact,    // Gate | Advisory
+    pub startup_deadline: Duration,    // default 30s
     pub stop_deadline: Duration,       // default 10s
     pub stop_progress_grace: Duration, // default 5s
 }
@@ -422,11 +432,14 @@ pub trait ServiceFactory: Send + Sync + 'static {
 
     fn policy(&self, cfg: &Value) -> ServicePolicy;
 
-    /// Default: Unchanged if equal, else Restart.
+    /// Default: Unchanged if canonical fingerprints are equal, else
+    /// Restart. Key order does not matter.
     fn classify_change(&self, old: &Value, new: &Value) -> ConfigChange;
 
-    /// Only for InPlace. Must be atomic.
-    async fn reload(&self, service: &Self::Service, new: &Value)
+    /// Only for InPlace. `service` is the live instance; use interior
+    /// mutability. Validate before mutating; `Err` must leave it
+    /// unchanged.
+    async fn reload(&self, service: &Arc<Self::Service>, new: &Value)
         -> Result<(), ServiceError>;
 }
 
@@ -434,8 +447,11 @@ pub enum ConfigChange { Unchanged, InPlace, Restart }
 ```
 
 `ServiceFactoryRegistry` stores `Box<dyn ErasedFactory>`. The erased
-service holds the type-erased instance for `get::<T>()` downcasting,
-the cached health probe, and the stop closure.
+service holds the type-erased instance for reference binding, the
+cached health probe, and the stop closure.
+
+`ErasedFactory::reload_erased` downcasts the erased instance and
+calls this. An in-place change must not require a filter rebuild.
 
 The `reload` contract is validate-and-prepare before mutate: if it
 returns `Err`, the live instance must be unchanged.
@@ -459,15 +475,22 @@ plus a live-pipeline counter. Every filter pipeline that uses a
 service carries a lease; dropping the pipeline drops the lease.
 
 ```rust
+pub struct ServiceGeneration(Arc<GenerationState>);
+
 pub(crate) struct GenerationState {
     id: u64,
     services: HashMap<String, Arc<ErasedService>>,
+    /// service name -> listener pipelines holding a lease
+    usage: RwLock<BTreeMap<String, BTreeSet<String>>>,
     live_pipelines: AtomicUsize,
     retired: AtomicBool,
     drained: Notify,
 }
 
 pub(crate) struct ServiceLease(Arc<GenerationState>);
+
+/// Validation mode: declared name -> concrete TypeId. No instances.
+pub struct ValidationMap(HashMap<String, TypeId>);
 ```
 
 The lease is attached as a no-op `PipelineExtension`, once per
@@ -482,6 +505,58 @@ are owned inline, and the iterative request router's step pipelines
 are `Arc<FilterPipeline>` owned by the IRR filter inside the
 listener pipeline. An in-flight runner holds the listener pipeline's
 `Arc`, so a step pipeline cannot outlive the lease.
+
+#### Registry API
+
+```rust
+pub struct ServiceRegistry {
+    current: ArcSwap<ServiceGeneration>,
+    runtime: ServiceRuntime,
+    factories: ServiceFactoryRegistry,
+}
+
+impl ServiceRegistry {
+    /// Names/types only; no construction.
+    pub fn validation(cfg: &ServicesConfig, factories: &ServiceFactoryRegistry)
+        -> Result<ValidationMap, ServiceError>;
+
+    /// Reuse Unchanged, apply InPlace, create Restart.
+    pub async fn prepare(&self, cfg: &ServicesConfig)
+        -> Result<PreparedServices, ServiceError>;
+
+    /// Publish the candidate; return the previous generation.
+    pub fn commit(&self, prepared: PreparedServices) -> CommitOutcome;
+
+    /// Generation-tagged metadata for admin and /ready.
+    pub fn snapshot(&self) -> ServiceSnapshot;
+}
+
+pub struct PreparedServices {
+    candidate: ServiceGeneration,
+    newly_created: Vec<Arc<ErasedService>>, // stopped on rollback
+    restarted: BTreeSet<String>,
+}
+
+pub struct CommitOutcome { pub previous: Option<ServiceGeneration> }
+
+pub struct ServiceSnapshot {
+    pub generation: u64,
+    pub services: Vec<ServiceView>,
+}
+
+pub struct ServiceView {
+    pub name: String,
+    pub type_name: String,
+    pub health: HealthSnapshot,
+    pub stale: bool,
+    pub policy: ServicePolicy,
+    pub pipelines: BTreeSet<String>,
+}
+```
+
+If pipeline build or activation fails after `prepare`, the caller
+stops `newly_created` and drops the candidate; the live generation
+and pipelines are unchanged.
 
 #### Reload sequencing
 
@@ -513,8 +588,8 @@ untouched.
 `--validate` and `--dump` call the existing startup validation path,
 which builds real filters with empty registries.
 
-- `ServiceRegistry::validation(config, factories)` builds the
-  name-to-type map and calls `validate_config` per instance. It does
+- `ServiceRegistry::validation(config, factories)` returns a
+  `ValidationMap` and calls `validate_config` per instance. It does
   not call `create`.
 - `reference::<T>(name)` checks that the name is declared and the
   type matches, then returns an unbound `ServiceRef<T>`.
@@ -529,9 +604,30 @@ a reachability check run a probe loop on the service runtime and
 publish `(ServiceHealth, observed_at)`. `health()` reads that
 snapshot and never blocks.
 
-`/ready` includes services whose policy is `readiness: gate`; a
-`Degraded` gate service fails readiness. `advisory` services appear
-in admin only.
+`/ready` gains a third `ReadinessMode` alongside the existing
+`serving` and `upstreams`:
+
+```rust
+pub enum ReadinessMode {
+    Serving,
+    Upstreams,
+    /// New: readiness from services whose policy is `gate`.
+    Services,
+}
+```
+
+In `services` mode, a `Degraded` service whose policy is
+`readiness: gate` fails `/ready`; `advisory` services never do.
+`serving` and `upstreams` keep their current behavior and ignore
+services. A combined `all` mode is a possible follow-on.
+
+The readiness handler reads the current generation snapshot (the
+same value the admin endpoint renders) and never acquires a handle
+or a lease. It sees the cached `HealthSnapshot`, so `/ready` stays
+non-blocking.
+
+This is separate from the Pingora/hyper required-services startup
+gate, which is not changed.
 
 Admin exposes `GET /api/services` with a generation-tagged snapshot:
 name, type, state, reason, `observed_at`, stale flag, readiness,
@@ -615,8 +711,22 @@ impl<'a> PipelineBuildContext<'a> {
 }
 ```
 
-Activation walks the recorded binders and fills each slot. Binding is
-idempotent, so a repeated activation attempt is a no-op.
+The build returns a `PreparedPipeline`; the transient
+`PipelineBuildState` only borrows the refs vector during the build,
+and activation consumes it.
+
+```rust
+pub struct PreparedPipeline {
+    pub listener: Arc<str>,
+    pub pipeline: FilterPipeline,
+    pub refs: Vec<ErasedRef>,
+}
+```
+
+Activation walks the recorded binders and fills each slot; binding is
+idempotent. Once every binder succeeds, it records
+`usage[service].insert(listener)` for each reference and attaches the
+pipeline lease, incrementing `live_pipelines`.
 
 #### Public API compatibility
 
@@ -631,7 +741,11 @@ idempotent, so a repeated activation attempt is a no-op.
   added only if that lifetime is wrong.
 
 Nothing in this proposal requires removing or changing the signature
-of an existing public registration method.
+of an existing public registration method. Adding
+`ReadinessMode::Services` is a public enum variant; no current
+consumer in `ai` or `extproc` matches on the enum, so it is
+additive today. Consider marking the enum `#[non_exhaustive]` before
+the next variant.
 
 #### Config, bounds, and credentials
 
@@ -646,6 +760,7 @@ services:
       policy:
         readiness: gate
         startup: fatal
+        startup_deadline: 60s
         stop_deadline: 60s
       max_connections: 50
       credentials:
@@ -702,8 +817,10 @@ no `services:` section means no registry and no behavior change.
    exists.
 4. **Policy is service-defined and operator-overridable.** Core
    supplies startup, readiness, stop deadline, and progress grace.
-5. **`/ready` honors `readiness: gate`.** Degraded gate services
-   fail readiness; advisory ones only show in admin.
+5. **`/ready` gains a `services` mode.** Under
+   `admin.readiness: services`, a `Degraded` gate service fails
+   readiness; advisory ones never do. `serving` and `upstreams`
+   are unchanged.
 6. **Change classification is service-defined.** Unchanged reuses,
    in place reloads, restart recreates and rebuilds affected
    pipelines. The default is conservative.
@@ -722,6 +839,8 @@ no `services:` section means no registry and no behavior change.
 ### Open Questions
 
 - A total bootstrap deadline across all services is deferred.
+- Should unreferenced services be constructed at all? Building only
+  referenced names would remove the `skip_if_unreferenced` policy.
 - Which release migrates the existing core registries onto this
   model?
 - Is a second worker thread enough for the service runtime, or must
@@ -741,8 +860,9 @@ no `services:` section means no registry and no behavior change.
   live state unchanged.
 - Startup error with `fatal` fails; with `skip_if_unreferenced` and
   no reference, startup succeeds.
-- `Degraded` plus `readiness: gate` fails `/ready`; `advisory` does
-  not.
+- `admin.readiness: services` plus `Degraded` plus
+  `readiness: gate` fails `/ready`; `advisory` does not.
+- `admin.readiness: serving` and `upstreams` ignore services.
 - Stop: a progressing drain is extended; a hung stop is abandoned,
   counted, and does not block exit.
 - `--validate` and `--dump`: no connection attempt, no migration, a
