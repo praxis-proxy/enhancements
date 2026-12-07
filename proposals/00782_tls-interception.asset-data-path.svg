@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1500" height="2090" viewBox="0 0 1500 2090" role="img" aria-labelledby="i782-title i782-desc" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif">
   <title id="i782-title">Issue 782 plan: TLS interception on the forward-proxy data path in Praxis</title>
-  <desc id="i782-desc">At listener load, Praxis reads a new interception config block, loads the interception CA and leaf minter, merges the origin trust roots, and builds an inner HttpProxy. Per CONNECT, the request runs the existing CONNECT pipeline and destination gate, then a new interception decision splits the path. A passthrough tunnel is the unchanged opaque relay. An intercepted tunnel is resolved without dialing, pumped into an in-memory duplex, checked for TLS or plaintext, terminated with a minted certificate when it is TLS, wrapped as an InterceptedStream, and served by the inner HTTP session; each decrypted request is checked against the CONNECT host, runs the listener pipeline, is pinned to the CONNECT destination, and is re-encrypted to a verified origin. Both paths meet at tunnel close. Added stages are green, changed stages amber, unchanged stages gray; dashed boxes are built once at listener load.</desc>
+  <desc id="i782-desc">At listener load, Praxis reads a new interception config block, loads the interception CA and leaf minter, merges the origin trust roots, and builds an inner HttpProxy. Per CONNECT, the request runs the existing CONNECT pipeline and destination gate, then a new interception decision splits the path. A passthrough tunnel is the unchanged opaque relay. An intercepted tunnel is resolved without dialing, pumped into an in-memory duplex, sent by its port to TLS termination with a minted certificate or straight to HTTP, wrapped as an InterceptedStream, and served by the inner HTTP session; each decrypted request is checked against the CONNECT host, runs the listener pipeline, is pinned to the CONNECT destination whatever route the pipeline picked, and is re-encrypted to a verified origin. Both paths meet at tunnel close. Added stages are green, changed stages amber, unchanged stages gray; dashed boxes are built once at listener load.</desc>
 
   <style>
     .gray  { fill: #f3f4f6; stroke: #9ca3af; stroke-width: 1; }
@@ -128,7 +128,7 @@
   <!-- R6: interception decision (added) -->
   <rect x="46" y="770" width="890" height="58" rx="8" class="green"/>
   <text x="491" y="790" text-anchor="middle" class="t">Interception decision</text>
-  <text x="491" y="808" text-anchor="middle" class="s">port in <tspan class="ms">ports</tspan>? → most specific <tspan class="ms">intercept</tspan> or <tspan class="ms">passthrough</tspan> rule → <tspan class="ms">default</tspan> · uses A</text>
+  <text x="491" y="808" text-anchor="middle" class="s">port listed? → most specific <tspan class="ms">intercept</tspan> or <tspan class="ms">passthrough</tspan> rule → <tspan class="ms">default</tspan> · uses A</text>
   <text x="491" y="822" text-anchor="middle" class="s">an IP-literal destination matches no host rule, so <tspan class="ms">default</tspan> decides; its leaf gets an IP SAN</text>
 
   <g marker-end="url(#arrow-gray)">
@@ -204,12 +204,10 @@
   <text x="600" y="1093" class="t">Pump: client ⇄ in-memory duplex</text>
   <text x="600" y="1111" class="s"><tspan class="ms">tunnel.rs</tspan> as is; far end is <tspan class="ms">tokio::io::duplex</tspan></text>
 
-  <!-- I4 TLS record check (added) -->
+  <!-- I4 transport from the port (added) -->
   <rect x="588" y="1152" width="348" height="52" rx="7" class="green"/>
-  <text x="600" y="1173" class="t">TLS or plaintext?</text>
-  <text x="600" y="1191" class="s">TLS record header → termination; else plaintext HTTP</text>
-  <rect x="884" y="1161" width="42" height="16" rx="8" class="pill"/>
-  <text x="905" y="1173" text-anchor="middle" class="pt">close</text>
+  <text x="600" y="1173" class="t">TLS port or plaintext port?</text>
+  <text x="600" y="1191" class="s">set by the port's list, never by the client's bytes</text>
 
   <!-- I5 TLS termination (added) -->
   <rect x="588" y="1232" width="348" height="52" rx="7" class="green"/>
@@ -243,7 +241,7 @@
   <!-- I10 upstream pinning (changed) -->
   <rect x="588" y="1632" width="348" height="52" rx="7" class="amber"/>
   <text x="600" y="1653" class="t">Upstream pinning</text>
-  <text x="600" y="1671" class="s">pipeline-selected route, else the CONNECT destination</text>
+  <text x="600" y="1671" class="s">always the CONNECT destination, never a pipeline route</text>
 
   <!-- I11 origin TLS (changed) -->
   <rect x="588" y="1712" width="348" height="52" rx="7" class="amber"/>
@@ -291,9 +289,9 @@
     <text x="770" y="1782">origin answers</text>
   </g>
 
-  <!-- Plaintext tunnels skip TLS termination -->
+  <!-- Plaintext ports skip TLS termination -->
   <path d="M588,1178 H578 V1338 H586" class="agr" marker-end="url(#arrow-green)"/>
-  <text x="567" y="1258" transform="rotate(-90 567 1258)" text-anchor="middle" class="alg">plaintext HTTP</text>
+  <text x="567" y="1258" transform="rotate(-90 567 1258)" text-anchor="middle" class="alg">plaintext port</text>
 
   <!-- Keep-alive loop: the next decrypted request on the same tunnel -->
   <path d="M588,1898 H560 V1498 H586" class="agr" marker-end="url(#arrow-green)"/>
@@ -313,9 +311,9 @@
     <!-- A config -->
     <text>
       <tspan x="982" y="179"><tspan class="la">New config block</tspan> <tspan class="m">forward_proxy.interception</tspan>, behind the</tspan>
-      <tspan x="982" y="194"><tspan class="m">tunnel-interception</tspan> cargo feature: <tspan class="m">ports</tspan>, <tspan class="m">default</tspan> (passthrough or</tspan>
-      <tspan x="982" y="209">intercept), host rules, and a <tspan class="m">tls</tspan> sub-block (CA, leaf validity, cache</tspan>
-      <tspan x="982" y="224">size, <tspan class="m">upstream_ca_bundle</tspan>). A pattern in both rule lists fails the load.</tspan>
+      <tspan x="982" y="194"><tspan class="m">tunnel-interception</tspan> cargo feature: <tspan class="m">plaintext_ports</tspan>, <tspan class="m">default</tspan>, host rules,</tspan>
+      <tspan x="982" y="209">and a <tspan class="m">tls</tspan> sub-block (its <tspan class="m">ports</tspan>, CA, leaf validity, cache size,</tspan>
+      <tspan x="982" y="224"><tspan class="m">upstream_ca_bundle</tspan>). The list a port is in sets its transport.</tspan>
     </text>
 
     <!-- B minter -->
@@ -323,7 +321,7 @@
       <tspan x="982" y="243"><tspan class="lg">New praxis-tls module</tspan> on the <tspan class="m">openssl</tspan> crate; <tspan class="m">rcgen</tspan> would pull in</tspan>
       <tspan x="982" y="258"><tspan class="m">ring</tspan>, which the FIPS build forbids. Load fails unless the cert is a CA,</tspan>
       <tspan x="982" y="273">matches its key, is unexpired, and its key file is not world-readable.</tspan>
-      <tspan x="982" y="288">One P-256 leaf key per process; leaves cached by host (LRU 1024, 24 h).</tspan>
+      <tspan x="982" y="288">One leaf key; leaves cached by host (LRU 1024) and minted off the lock.</tspan>
     </text>
 
     <!-- C trust roots -->
@@ -345,9 +343,10 @@
     <!-- R6 decision -->
     <text>
       <tspan x="982" y="786"><tspan class="lg">New stage.</tspan> Runs after the pipeline and <tspan class="m">allow_destinations</tspan> approve. A</tspan>
-      <tspan x="982" y="801">port not in <tspan class="m">ports</tspan> passes through; otherwise the most specific <tspan class="m">intercept</tspan></tspan>
+      <tspan x="982" y="801">port in neither list passes through; otherwise the most specific <tspan class="m">intercept</tspan></tspan>
       <tspan x="982" y="816">or <tspan class="m">passthrough</tspan> rule wins (exact over wildcard, longest suffix), else</tspan>
       <tspan x="982" y="831"><tspan class="m">default</tspan>. Logs <tspan class="m">tunnel_interception_decision</tspan> with its reason.</tspan>
+      <tspan x="982" y="846">The port's list fixes the tunnel's transport, TLS or plaintext.</tspan>
     </text>
 
     <!-- I1 resolve without dialing -->
@@ -366,19 +365,19 @@
       <tspan x="982" y="1135">stages below run while it pumps. Cost: one extra copy per byte (unmeasured).</tspan>
     </text>
 
-    <!-- I4 TLS record check -->
+    <!-- I4 transport from the port -->
     <text>
-      <tspan x="982" y="1170"><tspan class="lg">New stage.</tspan> The first 5 tunnel bytes are read, then replayed. A TLS</tspan>
-      <tspan x="982" y="1185">handshake record header (0x16, version 3.1 to 3.4) goes to termination</tspan>
-      <tspan x="982" y="1200">when <tspan class="m">tls</tspan> is configured and closes the tunnel when not. Anything else is</tspan>
-      <tspan x="982" y="1215">parsed as plaintext HTTP, so either way the tunnel is inspected.</tspan>
+      <tspan x="982" y="1170"><tspan class="lg">New stage.</tspan> The port's list picks the path; the client's bytes don't.</tspan>
+      <tspan x="982" y="1185">A TLS port goes to termination, where rustls refuses plaintext, so no</tspan>
+      <tspan x="982" y="1200">request on it, nor a secret a filter injects, reaches the origin in</tspan>
+      <tspan x="982" y="1215">cleartext. A plaintext port skips termination; TLS bytes there get 400.</tspan>
     </text>
 
     <!-- I5 termination -->
     <text>
       <tspan x="982" y="1250"><tspan class="lg">New stage.</tspan> Pingora's <tspan class="m">Acceptor::from_server_config</tspan>, one rustls config</tspan>
       <tspan x="982" y="1265">per tunnel. Its resolver serves B's cert only when SNI is absent or names</tspan>
-      <tspan x="982" y="1280">the CONNECT host, so a mismatch aborts before any mint. Offers <tspan class="m">http/1.1</tspan></tspan>
+      <tspan x="982" y="1280">the CONNECT host, and aborts the handshake otherwise. Offers <tspan class="m">http/1.1</tspan></tspan>
       <tspan x="982" y="1295">only; 10 s bound. A CA rejection is logged with its alert and CA fingerprint.</tspan>
     </text>
 
@@ -402,7 +401,8 @@
       <tspan x="982" y="1490"><tspan class="la">Changed dispatch.</tspan> <tspan class="m">request_filter</tspan> looks for an <tspan class="m">InterceptedStream</tspan></tspan>
       <tspan x="982" y="1505">before the CONNECT branch. A <tspan class="m">Host</tspan> (or absolute-form authority) that does</tspan>
       <tspan x="982" y="1520">not name the CONNECT host gets 421, so Host-based domain fronting fails.</tspan>
-      <tspan x="982" y="1535">The listener's TLS peer identity is copied into the request context.</tspan>
+      <tspan x="982" y="1535">A missing port means 443 on TLS, 80 on plaintext. <tspan class="m">execute</tspan> takes the</tspan>
+      <tspan x="982" y="1550">outer TLS peer identity from <tspan class="m">TunnelMeta</tspan>, not the minted session.</tspan>
     </text>
 
     <!-- I9 pipeline on plaintext (unchanged code) -->
@@ -414,10 +414,10 @@
 
     <!-- I10 pinning -->
     <text>
-      <tspan x="982" y="1650"><tspan class="la">Pinned destination.</tspan> The absolute-form rule, with the destination from</tspan>
-      <tspan x="982" y="1665"><tspan class="m">TunnelMeta</tspan>: a pipeline-selected upstream (<tspan class="m">router</tspan> + <tspan class="m">load_balancer</tspan>) keeps</tspan>
-      <tspan x="982" y="1680">control; otherwise <tspan class="m">build_destination_upstream</tspan> targets the CONNECT host</tspan>
-      <tspan x="982" y="1695">(TLS and SNI for a TLS tunnel), dialed at the checked address.</tspan>
+      <tspan x="982" y="1650"><tspan class="la">Pinned destination.</tspan> <tspan class="m">build_destination_upstream</tspan> targets the</tspan>
+      <tspan x="982" y="1665">CONNECT host from <tspan class="m">TunnelMeta</tspan> (TLS and SNI on a TLS port), dialed at the</tspan>
+      <tspan x="982" y="1680">checked address. A route a <tspan class="m">router</tspan> picked is discarded, since a routed</tspan>
+      <tspan x="982" y="1695">cluster could be plaintext or unverified. Absolute-form routing is unchanged.</tspan>
     </text>
 
     <!-- I11 origin TLS -->
@@ -425,7 +425,7 @@
       <tspan x="982" y="1730"><tspan class="la">Verified against C.</tspan> For a TLS tunnel the peer carries the merged</tspan>
       <tspan x="982" y="1745">trust list; Pingora's pool and verifier are unchanged. A certificate that</tspan>
       <tspan x="982" y="1760">does not verify answers 502 inside the tunnel, with no option to skip.</tspan>
-      <tspan x="982" y="1775">A plaintext tunnel's request leaves in plaintext, as absolute-form does.</tspan>
+      <tspan x="982" y="1775">Only a plaintext port's requests leave in plaintext, as absolute-form does.</tspan>
     </text>
 
     <!-- Join: tunnel close -->

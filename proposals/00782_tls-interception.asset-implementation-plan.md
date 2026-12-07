@@ -70,9 +70,9 @@ Goals (the requirements in praxis-proxy/praxis#782):
 - Protect the CA key: file permissions, no logging, zeroized buffers.
 
 Also in scope, though praxis-proxy/praxis#782 doesn't ask for it: inspecting plaintext HTTP inside
-a CONNECT tunnel. It lands first (PR 2) and is the same path minus TLS. Some
-clients do send plain HTTP through CONNECT, such as `ws://` WebSockets and
-`curl --proxytunnel`.
+a CONNECT tunnel, on ports the operator lists as plaintext. It lands first
+(PR 2) and is the same path minus TLS. Some clients do send plain HTTP through
+CONNECT, such as `ws://` WebSockets and `curl --proxytunnel`.
 
 Not in v1:
 
@@ -152,11 +152,16 @@ answer the CONNECT.
 **R6. Interception decision (new).** In `open_tunnel` (`handler/connect.rs`),
 after `allow_destinations` approves:
 
-1. A port not in `ports` passes through (reason `port`).
+1. A port in neither `plaintext_ports` nor `tls.ports` passes through
+   (reason `port`).
 2. Otherwise the most specific match across the `intercept` and `passthrough`
    lists decides, with `SniMatcher` semantics: exact over wildcard, longest
    suffix first. The reason is `intercept_rule` or `passthrough_rule`.
 3. With no match, `default` decides (reason `default`).
+
+The list that holds the port fixes the tunnel's transport, TLS or plaintext,
+and the transport is recorded in `TunnelMeta`. No tunnel bytes are read to
+choose it; see I4.
 
 An IP-literal destination matches no host rule, so `default` decides. Clients
 send no SNI for IP addresses, so that leaf gets an IP SAN. The decision is
@@ -200,20 +205,20 @@ into resolve-and-check and connect.
   over the client socket, with its buffered bytes, after the 2xx and remove
   that copy.
 
-**I4. TLS or plaintext (new).** The first 5 bytes from the inner half are
-buffered, then replayed into whichever path reads them.
+**I4. Transport from the port (new).** The transport R6 recorded picks the
+path. The client can't choose it.
 
-- **A TLS handshake record header** (`0x16`, then `0x03` and a minor version
-  of `0x01` to `0x04`) goes to I5 when `interception.tls` is configured. When
-  it isn't, the tunnel closes (reason `tls_not_configured`).
-- **Anything else** skips I5 and goes to I6 as plaintext HTTP. The inner
-  session's parser rejects bytes that aren't HTTP.
-- **Every byte is inspected either way.** A client can't avoid inspection by
-  switching between TLS and plaintext.
-- **The wait is bounded** by the handshake timeout, because server-first
-  protocols such as SSH send nothing.
-- **This is not a security control for TLS.** rustls already rejects anything
-  that isn't a ClientHello; the check's job is choosing the path.
+- **A TLS port** (in `tls.ports`) goes to I5. rustls refuses anything that
+  isn't a ClientHello, so plaintext HTTP sent to a TLS port fails the
+  handshake (reason `not_tls`). It never reaches the pipeline or the origin.
+- **A plaintext port** (in `plaintext_ports`) skips I5 and goes to I6. The
+  inner session's parser answers bytes that aren't HTTP, a ClientHello
+  included, with 400.
+- **Why not detect TLS from the first bytes.** Then the client would choose the
+  upstream's transport. A client that sent plaintext on a TLS port would have
+  its request, and any secret a filter such as `credential_injection` added to
+  it, sent to the origin in cleartext. With the transport fixed by the port, a
+  TLS port's requests always reach the origin over verified TLS (I11).
 
 **I5. TLS termination with a minted cert (new).** Each tunnel gets a
 `rustls::ServerConfig`.
@@ -227,15 +232,19 @@ buffered, then replayed into whichever path reads them.
   returns the cert only when `client_hello.server_name()` is absent or equals
   the CONNECT host (ASCII case-insensitive, trailing dot ignored). Otherwise
   the handshake fails with reason `sni_mismatch`.
-- **Minting happens before the handshake.** The cert comes from B on the
-  request task, because the CONNECT host is already known, rather than inside
-  rustls' callback.
+- **Minting happens before the handshake.** The request task awaits the cert
+  from B, because the CONNECT host is already known, rather than minting
+  inside rustls' callback. B signs on the blocking pool, not on the request
+  task; see [Certificate minting](#certificate-minting).
 - The handshake runs through Pingora's
   `Acceptor::from_server_config(..).tls_handshake(..)` under a 10-second
-  timeout.
+  timeout. The timeout also bounds a client that sends nothing, such as a
+  server-first protocol like SSH.
 - **Failure reasons** come from rustls' typed errors:
   - an `AlertReceived` of `UnknownCA`, `BadCertificate` or
     `CertificateUnknown` is `client_rejected_ca`;
+  - an `InvalidMessage` error, from bytes that aren't TLS such as plaintext
+    HTTP, is `not_tls`;
   - EOF is `client_hung_up`;
   - anything else is `handshake_failed`.
 - The `client_rejected_ca` warning includes the CA's SHA-256 fingerprint (as
@@ -248,17 +257,17 @@ buffered, then replayed into whichever path reads them.
 **I6. `InterceptedStream` (new).** It implements Pingora's `IO` traits by
 delegating to the stream under it.
 
-- That stream is a `TlsStream` over a replaying wrapper around the duplex
-  half, or the wrapper itself for a plaintext tunnel.
+- That stream is a `TlsStream` over the duplex half, or the duplex half
+  itself for a plaintext tunnel.
 - For a TLS tunnel, `Ssl` comes from the TLS stream, so `ctx.downstream_tls`
   is true and the TLS digest describes the minted session. A plaintext tunnel
   reports no TLS.
 - `GetSocketDigest` returns the outer connection's digest, so
   `client_addr`, `server_addr`, `ip_acl` and the local address from praxis-proxy/praxis#1720
   report the real client, not the duplex.
-- It carries `Arc<TunnelMeta>`: destination host and port, the checked dial
-  address, the outer listener's TLS peer identity, and a tunnel id for log
-  correlation.
+- It carries `Arc<TunnelMeta>`: destination host and port, the transport, the
+  checked dial address, the outer listener's TLS peer identity, and a tunnel
+  id for log correlation.
 
 **I7. Inner HTTP session (new).**
 
@@ -284,15 +293,27 @@ session.as_downstream().stream()
 When that finds a tunnel:
 
 - **The request must name the CONNECT host.** Its `Host` (or an absolute-form
-  authority) must be the CONNECT host, with the CONNECT port or no port when
-  that port is 443. Anything else gets **421** (RFC 9110 §15.5.20), so
-  `Host`-based domain fronting fails. Authority parsing is reused from
-  `forward_destination`.
+  authority) must be the CONNECT host. Anything else gets **421** (RFC 9110
+  §15.5.20), so `Host`-based domain fronting fails. Authority parsing is
+  reused from `forward_destination`.
+  - A port, when present, must be the CONNECT port.
+  - A missing port means the default port of the tunnel's transport (443 for
+    TLS, 80 for plaintext), as the `https` and `http` schemes define it (RFC
+    9110 §4.2), and that default must be the CONNECT port. So
+    `curl --proxytunnel http://host/`, which sends `CONNECT host:80` and then
+    `Host: host`, is accepted.
 - **The request context is filled in.** `TunnelMeta` is recorded in a new
-  `ctx.intercepted`, the outer peer identity is copied, and a
-  `TunnelIntercepted` request extension lets filters tell decrypted requests
-  apart.
+  `ctx.intercepted`, and a `TunnelIntercepted` request extension lets filters
+  tell decrypted requests apart.
 - **Then it runs as any request:** `request_filter::execute`.
+- **`execute` keeps the outer peer identity.** Today it sets
+  `ctx.peer_identity` from the session's TLS digest
+  (`request_filter/pipeline.rs`). For a decrypted request, that digest
+  describes the minted session, which has no client certificate, so the
+  outer identity would be lost. When `ctx.intercepted` is set, `execute`
+  takes `ctx.peer_identity` from `TunnelMeta` instead. A filter such as
+  `peer_identity_trust` then sees the client certificate the proxy listener
+  verified.
 
 A CONNECT inside a tunnel never gets here: D refuses it with 405.
 
@@ -304,16 +325,27 @@ A CONNECT inside a tunnel never gets here: D refuses it with 405.
   logs count both. Conditions can tell them apart by method. See open question
   2.
 
-**I10. Upstream pinning (changed).** The `forward_egress` rule, with the
-destination taken from `TunnelMeta`.
+**I10. Upstream pinning (changed).** A decrypted request always goes to the
+CONNECT destination taken from `TunnelMeta`.
 
-- A pipeline-selected upstream (`router` + `load_balancer`) keeps control.
-- Otherwise `ctx.upstream` comes from `build_destination_upstream`, dialed
-  at the checked address, and `ctx.upstream_is_forward_destination` is set.
+- `ctx.upstream` comes from `build_destination_upstream`, dialed at the
+  checked address, and `ctx.upstream_is_forward_destination` is set.
   - A TLS tunnel's upstream gets TLS, with SNI set to the CONNECT host and the
     trust list from C.
   - A plaintext tunnel's upstream is plaintext, as absolute-form `http://`
     forwarding is today.
+- **A route the pipeline picked is discarded.** This differs from
+  absolute-form forwarding, where a pipeline-selected upstream (`router` +
+  `load_balancer`) keeps control. Any upstream and cluster a filter selected
+  are cleared, and the discard is logged at debug.
+  - A routed cluster can be plaintext, or set `verify: false` under
+    `insecure_options.allow_tls_no_verify`. Honoring it would break I11's
+    verified-origin guarantee, and make the `Host` check and the checked
+    address moot.
+  - Decrypted requests are origin-form, so on a listener that also routes
+    origin-form traffic, the `router` can match them too. Refusing such
+    requests would break that listener; discarding the route doesn't.
+  - Re-routing is a follow-up; see open question 4.
 - There is no second `allow_destinations` check: it ran at CONNECT time on the
   same host and port, and listener config doesn't hot-reload.
 - The request is already in origin form.
@@ -359,7 +391,6 @@ listeners:
         - host: api.anthropic.com
           port: 443
       interception:
-        ports: [443]
         default: passthrough
         intercept:
           - host: "*.openai.com"
@@ -367,6 +398,7 @@ listeners:
         passthrough:
           - host: files.openai.com
         tls:
+          ports: [443]
           ca:
             cert_path: /etc/praxis/intercept-ca/tls.crt
             key_path: /etc/praxis/intercept-ca/tls.key
@@ -375,14 +407,19 @@ listeners:
           upstream_ca_bundle: /etc/praxis/origin-roots.pem
 ```
 
-PR 2 adds the block without `tls`, so its intercepted tunnels must carry
-plaintext HTTP. PR 3 adds `tls`.
+Each port that interception can apply to is listed once, with the transport
+its tunnels carry: `plaintext_ports` for plaintext HTTP, `tls.ports` for TLS.
+A port in neither list tunnels as today, which is why there is no exclusion
+list. Putting the TLS ports inside `tls` means a TLS port can't be listed
+without the CA that serves it. PR 2 adds the block with `plaintext_ports`, and
+PR 3 adds `tls`.
 
 | Field | Default | Bounds | Meaning |
 |---|---|---|---|
-| `ports` | required | non-empty, 1–65535 | Ports where interception can apply. List only ports that carry HTTP (over TLS, or plain). A port not listed tunnels as today, which is why there is no exclusion list. It has no default because the right ports depend on whether `tls` is set. |
+| `plaintext_ports` | `[]` | 1–65535 | Ports whose intercepted tunnels carry plaintext HTTP. Their requests go to the origin in plaintext, as absolute-form `http://` requests do. |
 | `default` | `passthrough` | `passthrough` or `intercept` | Action for a host no rule matches. |
 | `intercept`, `passthrough` | `[]` | `DestinationRule` entries | Host pattern plus optional port, with the same pattern rules as `allow_destinations` (DNS names, `*.` suffix wildcards, no IP literals). |
+| `tls.ports` | required with `tls` | non-empty, 1–65535 | Ports whose intercepted tunnels carry TLS. Plaintext sent to one fails the handshake, so their requests reach the origin only over verified TLS. |
 | `tls.ca.cert_path` | required with `tls` | | PEM: the signing CA, optionally followed by its issuers, which are served after the leaf. |
 | `tls.ca.key_path` | required with `tls` | | PEM private key in PKCS#8, PKCS#1 or SEC1. RSA of at least 2048 bits, or EC P-256 or P-384. |
 | `tls.leaf_validity_secs` | `86400` | 3600–604800 | A leaf is re-minted after this long; its `notAfter` is one hour later. |
@@ -400,9 +437,11 @@ Three ways to write it:
 
 The config fails to load when:
 
-- the same host pattern and port appear in both lists (compared
+- the same host pattern and port appear in both rule lists (compared
   case-insensitively);
-- a rule names a port that isn't in `ports`;
+- the block lists no port, in `plaintext_ports` or `tls.ports`;
+- a port appears in both `plaintext_ports` and `tls.ports`;
+- a rule names a port that is in neither;
 - the binary was built without `tunnel-interception`. Like `forward_proxy`
   without `forward-proxy`, the key is then rejected at parse.
 
@@ -470,17 +509,36 @@ A restart gets a new key.
 
 **Cache**
 
-- `Mutex<lru::LruCache<String, Entry>>`, keyed by the lowercased host and
-  independent of port. `lru` is already in the lockfile through the Pingora
-  fork.
+- `std::sync::Mutex<lru::LruCache<String, Arc<OnceCell<Entry>>>>`, keyed by
+  the lowercased host and independent of port, with `tokio::sync::OnceCell`.
+  `lru` is already in the lockfile through the Pingora fork.
 - An entry holds `Arc<CertifiedKey>`, `refresh_at` and `not_after`, all as
   `SystemTime`. Rust's `Instant` stops during system suspend on Linux and
   macOS, as Go's monotonic clock does. Cortex hit that on laptops, so wall
   time is used here.
-- A miss mints while holding the lock, as Cortex does. That's under a
-  millisecond with a P-256 CA, and several milliseconds with an RSA-4096 CA
-  (unmeasured). If contention shows, mint outside the lock with one minting
-  at a time per host.
+- **The lock is held only to look up or insert a cell**, never while signing
+  and never across an `.await`.
+  - A lookup takes the host's cell, or inserts an empty one, and releases the
+    lock.
+  - The request task then awaits `cell.get_or_try_init(mint)`. Concurrent
+    misses for one host share one mint: the first runs it, the rest wait on
+    the cell. Requests for other hosts don't wait at all.
+  - A failed mint leaves the cell empty, so the next request retries it. An
+    expired entry is swapped for a new cell under the lock, but only if the
+    cell is still the one that expired, so it is replaced once.
+- **Signing runs in `tokio::task::spawn_blocking`**, as DNS resolution does
+  (`resolve_upstream` in `upstream_peer.rs`). A semaphore bounds concurrent
+  mints to a small constant (4, unmeasured), so a burst of new hosts can't
+  fill the blocking pool.
+- **Why not Cortex's minting under the lock.** In Go, a goroutine waiting on a
+  mutex is parked, and its thread runs other goroutines. In Tokio, a task
+  waiting on a `std::sync::Mutex` blocks its worker thread. That stalls every
+  task on the thread, cache hits and unrelated requests included. With
+  `runtime.work_stealing: false`, no other worker can take those tasks over.
+- **Costs (unmeasured):** tens of microseconds per mint with a P-256 CA,
+  about a millisecond with RSA-2048 (cert-manager's default CA key), and
+  several with RSA-4096. A hit costs one short lock hold. `spawn_blocking`
+  adds a thread hand-off per miss, which is small next to an RSA signature.
 
 **FIPS**
 
@@ -496,10 +554,11 @@ v1 always fails closed:
 
 | Condition | Outcome | Reason |
 |---|---|---|
-| The client's SNI names another host | handshake aborted before minting | `sni_mismatch` |
-| `Host` names another host | 421 | `misdirected` |
-| TLS on an intercepted tunnel, with no `tls` configured | tunnel closed | `tls_not_configured` |
-| Bytes that are neither TLS nor HTTP | 400 from the inner HTTP session, then closed | |
+| The client's SNI names another host | handshake aborted; no cert is minted for the SNI name | `sni_mismatch` |
+| `Host` names another host, or a port other than the CONNECT port | 421 | `misdirected` |
+| Plaintext, or any other non-TLS bytes, on a TLS port | handshake fails, tunnel closed; nothing reaches the pipeline or the origin | `not_tls` |
+| TLS, or any other non-HTTP bytes, on a plaintext port | 400 from the inner HTTP session, then closed | |
+| A filter selects a route for a decrypted request | route discarded; the request goes to the CONNECT destination | |
 | The client rejects the CA | connection closed, warning with the CA fingerprint; the next connection is intercepted again | `client_rejected_ca` |
 | The origin's certificate doesn't verify | 502 inside the tunnel | `origin_unverified` |
 | Minting fails | tunnel closed, error logged | `mint_failed` |
@@ -516,9 +575,15 @@ later connections passed through unread, and those connections bypass
 - `allow_destinations` checks the CONNECT host.
 - SNI and `Host` must both name that host.
 - The origin is dialed at the address checked before the 200.
+- Every decrypted request goes to that destination; a pipeline route can't
+  move it.
+- The port fixes the transport, so a TLS port's requests reach the origin
+  only over verified TLS.
 
 Together these rule out DNS rebinding and domain fronting through SNI or
-`Host`. The private-IP guard is unchanged (`allow_private_upstreams`).
+`Host`. They also keep a secret that `credential_injection` adds on a TLS
+port from leaving in cleartext. The private-IP guard is unchanged
+(`allow_private_upstreams`).
 
 **Distributing trust** to clients is the operator's job. The docs cover:
 
@@ -537,7 +602,7 @@ Together these rule out DNS rebinding and domain fronting through SNI or
 - **Decision events:** `tunnel_interception_decision` (info), with
   destination, client, decision and reason (`port`, `intercept_rule`,
   `passthrough_rule`, `default`).
-- **Failure events (warn):** `sni_mismatch`, `tls_not_configured`,
+- **Failure events (warn):** `sni_mismatch`, `not_tls`,
   `client_rejected_ca`, `client_hung_up`, `handshake_failed`,
   `origin_unverified`, `mint_failed`.
 - **Filter metadata:** `tunnel.intercepted` and `tunnel.interception_reason`
@@ -560,9 +625,9 @@ reviewer, and the Stages column uses the diagram's labels.
 
 | # | PR | Contents | Stages | Production lines |
 |---|---|---|---|---|
-| 1 | `feat(tls): mint certificates for intercepted tunnels` | CA loader and checks, leaf minter, leaf cache, SNI-pinned resolver, handshake-failure classification, Criterion bench, FIPS-mode test. A library only: no config, no behavior change. | B | ~600–750 |
-| 2 | `feat(protocol): inspect plaintext HTTP inside CONNECT tunnels` | The `dial_destination` split and the `Arc` for `ForwardProxyRuntime`; the `forward_proxy.interception` block (`ports`, `default`, `intercept`, `passthrough`) and the `tunnel-interception` feature; the inner proxy; the duplex; `InterceptedStream`; dispatch with the 421 check; upstream pinning; decision logging and tunnel-close metadata; example config and end-to-end test. | A, D, R6, I1–I4, I6–I10, I12–I13, tunnel close | ~550–650 |
-| 3 | `feat(protocol): intercept TLS inside CONNECT tunnels` | The `interception.tls` sub-block; TLS records routed to termination with a minted cert; IP SANs; origin verification with the merged trust list and the new `CachedClusterTls` constructor; `docs/operating/tls-interception.md`; example config and end-to-end test. | A (`tls`), C, I4 (TLS branch), I5, I11 | ~450–550 |
+| 1 | `feat(tls): mint certificates for intercepted tunnels` | CA loader and checks, leaf minter, leaf cache (one mint per host, signing on the blocking pool), SNI-pinned resolver, handshake-failure classification, Criterion bench, FIPS-mode test. A library only: no config, no behavior change. | B | ~600–750 |
+| 2 | `feat(protocol): inspect plaintext HTTP inside CONNECT tunnels` | The `dial_destination` split and the `Arc` for `ForwardProxyRuntime`; the `forward_proxy.interception` block (`plaintext_ports`, `default`, `intercept`, `passthrough`) and the `tunnel-interception` feature; the inner proxy; the duplex; `InterceptedStream`; dispatch with the 421 check and the outer peer identity; upstream pinning; decision logging and tunnel-close metadata; example config and end-to-end test. | A, D, R6, I1–I4, I6–I10, I12–I13, tunnel close | ~550–650 |
+| 3 | `feat(protocol): intercept TLS inside CONNECT tunnels` | The `interception.tls` sub-block with its `ports`; TLS ports routed to termination with a minted cert; IP SANs; origin verification with the merged trust list and the new `CachedClusterTls` constructor; `docs/operating/tls-interception.md`; example config and end-to-end test. | A (`tls`), C, I4 (TLS branch), I5, I11 | ~450–550 |
 | 4 | `feat(metrics): observe tunnel interception` | Decision, handshake-failure, mint and cache counters; the CA fingerprint in rejection warnings; CA details logged at startup. | R6, I5, tunnel close | ~150–200 |
 
 Every PR carries the tests for its own code. PRs 2 and 3 each add an example
@@ -615,10 +680,12 @@ human author.
 
 **Unit tests**
 
-- Config: defaults, bounds, unknown fields, a pattern in both lists, a rule
-  port outside `ports`, IP-literal patterns refused, round trip.
-- Decision: the port gate, exact over wildcard across both lists, `default`
-  in both directions, IP literals falling to `default`.
+- Config: defaults, bounds, unknown fields, a pattern in both rule lists, no
+  port listed, a port in both port lists, a rule port in neither, IP-literal
+  patterns refused, round trip.
+- Decision: the port gate and the transport it records, exact over wildcard
+  across both lists, `default` in both directions, IP literals falling to
+  `default`.
 - CA:
   - valid RSA and EC CAs, and each key encoding;
   - refused: a leaf cert used as a CA, a key mismatch, an expired CA, a
@@ -626,14 +693,26 @@ human author.
 - Minter:
   - SAN, key usage, EKU, basic constraints, validity clamping, and an IP SAN;
   - the chain verifies against the CA with OpenSSL's `X509StoreContext`;
-  - cache hits, expiry by `SystemTime`, the LRU bound.
+  - cache hits, expiry by `SystemTime`, the LRU bound;
+  - concurrent misses for one host mint once, and a miss for another host
+    doesn't wait on them;
+  - a failed mint is retried by the next request, and an expired entry is
+    replaced once.
 - Resolver: SNI absent, matching (with case and trailing-dot variants), and
   different.
-- Handshake failure classification for each alert.
+- Handshake failure classification for each alert, and plaintext HTTP as
+  `not_tls`.
 - Host check:
-  - matching ports, and a missing port when the CONNECT port is 443;
+  - matching ports;
+  - a missing port on a TLS tunnel to port 443 and on a plaintext tunnel to
+    port 80, using the request heads `curl --proxytunnel` sends for
+    `https://host/` and `http://host/`. Loopback tests can't bind ports 80 and
+    443, so the default ports are covered here;
+  - a missing port on any other CONNECT port gets 421;
   - an absolute-form authority inside the tunnel;
-  - a mismatch gets 421.
+  - a host mismatch gets 421.
+- `execute` on an intercepted request: `ctx.peer_identity` comes from
+  `TunnelMeta`, not from the inner TLS digest.
 
 **Integration tests.** In
 `tests/integration/tests/suite/forward_proxy_intercept.rs`, with
@@ -647,7 +726,14 @@ PR 2, plaintext tunnels to a plain HTTP origin:
   the same tunnel still works.
 - A passthrough destination's bytes reach the origin untouched.
 - A `Host` mismatch gets 421.
-- TLS on an intercepted tunnel, with no `tls` configured, closes it.
+- A TLS ClientHello on a plaintext port gets 400, and nothing reaches the
+  origin.
+- With a `router` in the listener's chain whose route matches the decrypted
+  request, the request still reaches the CONNECT destination, not the routed
+  cluster.
+- Through a proxy listener that requires client certificates,
+  `peer_identity_trust` admits a decrypted request from a trusted client
+  certificate and refuses one from an untrusted certificate.
 - A CONNECT inside the tunnel gets 405.
 - The idle timeout and max duration still end an intercepted tunnel.
 - Each inspected request writes an access record, as does the tunnel.
@@ -664,8 +750,8 @@ from the test utilities:
   `upstream_ca_bundle` names its CA.
 - A client that doesn't trust the CA fails the handshake, and
   `client_rejected_ca` is logged.
-- A plaintext and a TLS client to the same intercepted destination are both
-  inspected.
+- With `credential_injection` in the chain, a client that sends plaintext
+  HTTP to a TLS port fails the handshake, and the origin receives nothing.
 
 `upstream_ca_bundle` also solves origin trust in tests. No HTTPS absolute-form
 tests exist yet, and this avoids the re-exec-with-`SSL_CERT_FILE` pattern in
@@ -681,7 +767,9 @@ covering every configured variant (an intercepted host and a passthrough
 host). Then run `cargo xtask sync-example-readme --fix`.
 
 **Benchmarks** (in `tests/benches`): minting with a P-256 CA and an RSA-2048
-CA, and a cache hit.
+CA, and a cache hit. One more bench runs a burst of misses for new hosts with
+an RSA-2048 CA, and measures two things meanwhile: cache-hit latency, and the
+scheduling delay of an unrelated task on the same runtime.
 
 **FIPS:** `make lint-fips`, `make test-fips` and `make fips-deps` with the
 feature on, plus a test that mints with an approved CA and refuses an RSA-1024
@@ -691,7 +779,9 @@ CA.
 
 - `docs/operating/tls-interception.md`: creating a CA with
   `nameConstraints`, distributing trust per client runtime, passthrough for
-  pinned services, Kubernetes file modes;
+  pinned services, Kubernetes file modes, and a warning that a plaintext
+  port's requests leave in cleartext, along with any credential a filter
+  injects;
 - the field entries in `docs/operating/configuration.md`;
 - an architecture note on the inner session;
 - a CHANGELOG entry under `[Unreleased]`.
@@ -700,8 +790,8 @@ CA.
 
 - **Copying:** the duplex adds one copy per byte in each direction.
 - **Per-tunnel setup:** one `ServerConfig` build per tunnel.
-- **Minting under the lock:** worst with an RSA-4096 CA and many new hosts
-  at once.
+- **Minting:** a miss waits on a blocking-pool thread, and a burst of new
+  hosts queues behind the mint semaphore. That's worst with an RSA-4096 CA.
 - **Pipeline runs twice:** once for the CONNECT, once per decrypted request.
 - **HTTP/1.1 only:** HTTP/2-only clients, gRPC among them, fail on
   intercepted hosts. Pass them through until HTTP/2 inside tunnels lands.
@@ -723,8 +813,9 @@ CA.
 3. **Verify the origin before the 200?** Cortex's `fail_closed` mode sends a
    HEAD first. That costs one origin handshake per CONNECT, but a broken
    origin then gets a 502 on the CONNECT instead of a dead tunnel.
-4. **Re-routing.** Should a `router` be allowed to send decrypted requests to
-   another cluster, as absolute-form requests allow (I10)?
+4. **Re-routing.** Settled for v1: a decrypted request always goes to the
+   CONNECT destination, and a pipeline route is discarded (I10). Allowing a
+   `router` to send decrypted requests to another cluster is a follow-up.
 5. **Key-file check.** Is refusing world-readable keys strict enough, and
    does Kubernetes need an escape hatch? If so, as a global `insecure_options`
    flag.
@@ -740,6 +831,9 @@ CA.
 - HTTP/2 inside tunnels (a `TunnelMeta` path on HTTP/2, then the `h2` ALPN).
 - CA hot reload through `CertWatcher`, clearing the leaf cache on each swap.
 - Filters deciding which tunnels to intercept.
+- Re-routing decrypted requests to a cluster. The routed upstream must meet
+  the same checks as the CONNECT destination: verified TLS for a TLS port,
+  and the destination rules.
 - A fork change to hand over the client socket after the 2xx, removing the
   duplex copy.
 - A fail-open mode behind `insecure_options`, if anyone asks for one.
@@ -752,11 +846,11 @@ CA.
 | CA checks | Is a CA, has `keyCertSign`, matches its key | The same, plus expiry and file mode |
 | Leaf key | One P-256 key per process | The same |
 | Leaf fields | 128-bit serial, CN and SAN (IP SAN for IPs), serverAuth, 24 h plus 1 h | The same; validity configurable, and the `notBefore` margin wider |
-| Cache | LRU 1024, TTL on the wall clock, minted under the lock | The same |
+| Cache | LRU 1024, TTL on the wall clock, minted under the lock | LRU and TTL the same; minted outside the lock, once per host, on the blocking pool |
 | Signing | Go `crypto/x509` | The `openssl` crate (FIPS) |
 | SNI | Mints for any SNI unless `fail_closed` | Always the CONNECT host |
 | On failure | Fail open, with per-host and per-program skip sets | Fail closed |
-| Which hosts | Every host on 443/8443 except a pass-through list | `ports`, plus `default` and both rule lists |
+| Which hosts | Every host on 443/8443 except a pass-through list | `plaintext_ports` and `tls.ports`, plus `default` and both rule lists |
 | Serving decrypted traffic | Go `http.Server`/`http2.Server`, HTTP/2 included | Pingora's inner `HttpProxy`, HTTP/1.1 in v1 |
 | Origin | HEAD probe before minting; system roots plus a bundle; optional insecure | Lazy, through Pingora's pool; system roots plus a bundle; no insecure option |
 | With Praxis | Praxis mode keeps the Go bridge in front of a Praxis-based gateway | Native in Praxis |
