@@ -11,11 +11,16 @@ authors:
 graduation_criteria:
   - Service lifecycle capability (health / stop) shape agreed by stakeholders
   - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders, including `admin.readiness: services`
+  - Provisioning contract (startup-only, idempotent, forward-only, backward-compatible) agreed
+  - Instance lease and cleanup-scope semantics agreed
+  - Combined generation (services + pipelines + usage) publish agreed
   - Design of the unified build context agreed (replaces `RegisteredFilterFactory` variants; server-scoped vs per-pipeline state split)
   - Service factory registration integrated into `ServerComposition`
   - Public registration methods (`register`, `register_with_class`, `register_chain_binding*`) preserved or deprecated with a migration path
   - Reload sequencing (service config change → filter chain rebuild) implemented and tested
-  - Validation mode resolves service references without constructing services, and `--dump` redacts `services:`
+  - Validation mode resolves service references without provisioning or constructing services, and `--dump` omits factory-owned service config
+  - Per-process overlap bound and global connection budget documented
+  - Probe freshness for gate readiness agreed
   - Storage backend (00099) uses the service lifecycle as its connectivity layer
   - Relation to 01042 (pipeline-scoped filter task supervisor) documented
   - Additive default: a config with no `services:` section behaves exactly as today, proven by test
@@ -52,24 +57,25 @@ lifecycle independently from any individual filter chain.
 
 A service:
 
-- Is declared by name in a top-level `services:` config section
-  and constructed before any pipeline is built.
-- Survives filter-chain hot-reload when its entry is unchanged, or
-  when its factory says the change can be applied in place.
-- Starts up through an async factory call on a dedicated runtime
-  the registry owns and keeps alive. A configurable deadline
-  applies per service. A startup error is fatal unless the
-  service is unreferenced and its policy allows skipping it.
+- Is declared by name in a top-level `services:` config section.
+  At process startup every declared service is provisioned; only
+  services named by `filters[].service` are constructed.
+- Survives filter-chain hot-reload when its entry is unchanged; a
+  changed entry is restarted as a new instance.
+- Is constructed through an async factory call on a dedicated
+  runtime the registry owns and keeps alive. A configurable
+  deadline applies per service. A referenced service that fails to
+  provision or construct is fatal.
 - Can enter a `Degraded` state after startup. Whether that state
   gates `/ready` is a per-service policy, so a drain-like service
   can be advisory while a hard dependency fails readiness.
 - Is stopped when its config changes on reload or when it is
-  removed from `services:`, once no live filter pipeline
-  generation still references it.
+  removed from `services:`, once no pipeline or task holds an
+  instance lease.
 
 The `ServiceRegistry` maps service names to live instances,
-tracks which filter pipeline generations reference each, and
-drives the start / stop lifecycle.
+tracks which pipelines and tasks lease each, and drives the
+provision / construct / stop lifecycle.
 
 ### Operational semantics
 
@@ -78,16 +84,19 @@ rules:
 
 | Concern | Mechanism |
 |---------|-----------|
-| Startup failure | `startup` policy: `fatal` (default) or `skip_if_unreferenced`; a service may also start `Degraded` |
-| Readiness | `readiness` policy: `gate` (`Degraded` fails `/ready` under `admin.readiness: services`) or `advisory` |
-| Config change | Factory classifies the change as `unchanged`, `in_place`, or `restart`; the default is `restart` |
+| Provisioning | At startup every declared service is provisioned (idempotent, forward-only, backward-compatible); only `filters[].service` names are constructed |
+| Startup failure | A referenced service that fails is fatal; an unreferenced provisioning failure warns and leaves it unprovisioned (using it later requires a restart) |
+| Readiness | `readiness` policy: `gate` (`Degraded` or stale fails `/ready` under `admin.readiness: services`) or `advisory` |
+| Config change | Factory classifies the change as `unchanged` or `restart`; the default is `restart` |
 | Stop | Factory gets a stop context with its `stop_deadline` and reports progress, so the registry can tell a slow drain from a hung stop |
-| Validation | `--validate`/`--dump` resolve service names and types without constructing them; filters receive a reference that is bound at pipeline activation |
+| Validation | `--validate`/`--dump` resolve service names and types without provisioning or constructing them; filters receive a reference that is bound at pipeline activation |
 | Admin view | Read-only, generation-tagged snapshot; no service handle and no lease |
-| Credentials | Supplied through the same indirection filters use today (`env_var`/file), never stored by the registry; `--dump` redaction must cover `services:` |
+| Credentials | Supplied through the same indirection filters use today (`env_var`/file), never stored by the registry; `--dump` omits factory-owned config |
+| Overlap | Per-service `max_overlapping_instances` (default 2); a reload that would exceed it is rejected and retried by the watcher |
 
 Reload is rejected when any filter references a service that is
-not declared, including a service removed by that reload.
+not declared, including a service removed by that reload, or when a
+retained listener still holds one.
 
 ### Tenancy
 
@@ -105,6 +114,10 @@ tenant isolation and does not need to.
   a typed `ServiceRef<T>`; the registry binds it to a concrete
   handle at pipeline activation — synchronous at use, no factory,
   no async in filter code.
+- Separate startup provisioning from runtime construction, so a
+  config reload can never run a migration.
+- Lease service instances, so a long request on an older
+  generation keeps a shared pool alive across generations.
 - Give storage backends (00099) the startup, health, and shutdown
   lifecycle they need; this is one of the primary motivations.
 - Let a filter hold a service reference that binds to the live
@@ -149,13 +162,15 @@ tenant isolation and does not need to.
   implementations. Existing core registries (`KvStoreRegistry`,
   `SessionStoreRegistry`, `SlowStartRegistry`) migrate onto this
   lifecycle later.
-- Tracking non-pipeline consumers (background jobs, other
-  services) in this iteration; only filter pipelines hold
-  lifecycle leases.
+- Tracking consumers other than filter pipelines and their
+  supervised tasks in this iteration; background jobs and other
+  services do not hold leases.
 - Registry-level tenant isolation or per-route scoping. A
   service scopes its own per-user data; see Tenancy above.
-- A global cap across services. Bounds are per service,
-  mirroring cluster/listener `max_connections` validation.
+- A cluster-wide connection cap. The overlap bound is per process;
+  global capacity is an external limiter concern.
+- A general config-redaction model for filters and services. This
+  proposal only omits factory-owned service config from `--dump`.
 
 ## Why?
 
@@ -215,10 +230,10 @@ criterion, not an assumption.
   I want a shared connection pool that survives filter-chain
   hot-reload so that a config change does not flush open
   connections.
-- As a filter author, I want to run schema migrations inside
-  `ServiceFactory::create` and have the registry refuse to
-  build pipelines until they complete, so the filter is never
-  live against a stale schema.
+- As a filter author, I want to run schema migrations during
+  startup provisioning, before any pipeline is built, so the
+  filter is never live against a stale schema and a config
+  reload never migrates.
 - As a filter author, I want to encapsulate a circuit breaker
   inside my service so the breaker accumulates state across
   requests and reloads without each filter instance reinventing
@@ -229,13 +244,14 @@ criterion, not an assumption.
 - As a platform engineer doing a hot reload, I want services
   that are no longer referenced by any pipeline to be stopped
   and their resources released without a process restart.
-- As a service author, I want to choose whether my service's
-  startup failure is fatal and whether `Degraded` gates
+- As a service author, I want to choose whether `Degraded` gates
   readiness, because a drain can tolerate it and a hard
   dependency cannot.
-- As a service author, I want to say which config changes can be
-  applied in place, so a cosmetic change does not restart my
-  pool.
+- As a platform engineer, I want a reload that adds a new service
+  declaration to fail with restart-required rather than skip
+  provisioning.
+- As a service author, I want a long-running request on an older
+  generation to keep my pool alive until it completes.
 - As a service author doing a graceful drain, I want the
   registry to distinguish a slow-but-progressing stop from a hung
   one.
@@ -262,19 +278,25 @@ implementations live in extension crates.
 
 ### Requirements
 
-- A registry-internal lifecycle capability (`health`, `stop`) that
-  filter code cannot reach.
-- A typed filter-facing reference that is bound to a live service
-  at pipeline activation and is never bound in validation mode.
-- Services survive a reload when their configuration is unchanged,
-  or when the factory says the change can be applied in place.
-- A changed or removed service is stopped only after the last
-  filter pipeline generation that references it has drained.
-- Startup, readiness, stop, and config-change behavior are
-  service-defined policies with operator overrides.
-- `--validate` and `--dump` remain side-effect-free.
+- Startup-only provisioning: schema work never runs on a config
+  reload.
+- Only services named by `filters[].service` are constructed.
+- A typed filter-facing reference that is bound at pipeline
+  activation and never bound in validation mode.
+- Instance-level leases: a service stops only when every pipeline
+  and task holder has released it.
+- A cleanup scope so probes and background tasks cannot outlive
+  rollback or retirement.
+- A process-shutdown path that stops the current generation.
+- One combined generation (services, listener pipelines, usage)
+  published atomically.
+- Service-defined readiness and change classification.
+- A per-service overlap bound and a documented global connection
+  budget.
+- Probe freshness so a stale cache cannot keep a gate service
+  ready.
 - A generation-tagged admin snapshot with no handle or lease.
-- The existing public filter registration methods keep working.
+- Existing public filter registration methods keep working.
 - A test-only service in core exercises the lifecycle end to end.
 
 ### Design
@@ -297,6 +319,9 @@ impl<T: Send + Sync + 'static> ServiceRef<T> {
     pub fn get(&self) -> Result<&ServiceHandle<T>, ServiceNotActive>;
     pub fn health(&self) -> Result<ServiceHealth, ServiceNotActive>;
     pub fn snapshot(&self) -> Result<HealthSnapshot, ServiceNotActive>;
+    /// A task that holds a reference across an await must hold a lease.
+    pub fn lease(&self) -> Result<ServiceLease, ServiceNotActive>;
+    pub(crate) fn erased(&self) -> ErasedRef;
 }
 ```
 
@@ -308,20 +333,29 @@ for domain methods and has no lifecycle method.
 #[derive(Clone)]
 pub struct HealthSnapshot {
     pub state: ServiceHealth,
+    /// When the probe last wrote this value.
     pub observed_at: Option<Instant>,
+    /// Bumped when the probe configuration changes.
+    pub epoch: u64,
 }
 
 impl<T: Send + Sync + 'static> ServiceHandle<T> {
     pub fn snapshot(&self) -> HealthSnapshot;
     pub fn health(&self) -> ServiceHealth { self.snapshot().state }
+    /// Opaque token for a task that holds this reference across an
+    /// await; acquired through `ServiceRef::lease`.
+    pub(crate) fn lease(&self) -> ServiceLease;
 }
 ```
+
+The handle also carries the instance's lease token, so a task can
+keep the backing service alive independently of the pipeline.
 
 Contract: filters call `get()` from request or hook code, never from
 `from_config`. That is what lets `--validate` construct filters
 without services.
 
-#### Lifecycle capability
+#### Lifecycle capability and cleanup
 
 Lifecycle is a registry-owned capability, not a trait on the domain
 type. Factories return a `Service<T>` that bundles the instance, a
@@ -338,34 +372,39 @@ impl<T: Send + Sync + 'static> Service<T> {
     /// Default probe is Ready; default stop returns Stopped immediately.
     pub fn new(inner: Arc<T>) -> Self;
     /// `probe` must be a cheap read of a snapshot the service keeps
-    /// current; it must not perform I/O. Probe-driven services own an
-    /// `ArcSwap<HealthSnapshot>` and update it from their loop.
+    /// current; it must not perform I/O.
     pub fn with_health<F>(self, probe: F) -> Self
     where F: Fn(&T) -> HealthSnapshot + Send + Sync + 'static;
     pub fn on_stop<F>(self, stop: F) -> Self
     where F: Fn(Arc<T>, StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync + 'static;
     pub(crate) fn erase(self) -> ErasedService;
 }
+```
 
-pub(crate) struct ErasedService {
-    any: Arc<dyn Any + Send + Sync>, // downcast when binding a reference
-    probe: Arc<dyn Fn() -> HealthSnapshot + Send + Sync>,
-    stop: Box<dyn Fn(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>,
-    type_id: TypeId,
-    type_name: &'static str,
-    config: Value,         // for classify_change; never rendered
-    policy: ServicePolicy, // for /ready and admin
+The registry creates a cleanup scope per instance before `create`:
+
+```rust
+pub struct ServiceCtx { /* cancellation + task tracker + runtime */ }
+
+impl ServiceCtx {
+    /// The only supported way for a service to start a background
+    /// task or probe loop.
+    pub fn spawn<F>(&self, f: F) -> JoinHandle<F::Output>;
+    pub fn cancelled(&self) -> bool;
 }
 ```
 
-`erase` captures the instance in the probe and stop closures. It
-retains the declared config for change classification, the resolved
-policy for readiness and admin, and the concrete `TypeId` and type
-name for reference binding.
+`CleanupScope` owns a `CancellationToken` and a `TaskTracker`.
+Rollback and retirement run `cancel → drain (bounded) → stop`. A
+factory that calls `tokio::spawn` directly violates the contract;
+its task is not tracked.
 
 A domain type may have an inherent `close()` or `shutdown()` method,
-but the registry never reaches it through `ServiceHandle`. There is
-no `ManagedService` trait on the domain type.
+but the registry's stop callback is not reachable through
+`ServiceHandle`. Filters cannot invoke the registry's stop callback.
+A service can reserve shutdown for the registry by exposing a domain
+type whose public API gives filters no way to close the underlying
+instance.
 
 `StopContext` carries the deadline and a progress sink:
 
@@ -390,6 +429,58 @@ shutdown budget (`shutdown_timeout_secs`). A stop with no progress in
 that window is treated as hung, abandoned, and counted. A hung
 service never wedges process exit.
 
+#### Provisioning and construction
+
+Migrations are a binary-version concern, not a config-change concern.
+They are a separate startup phase, not part of `create`.
+
+```rust
+pub trait ServiceFactory: Send + Sync + 'static {
+    type Service: Send + Sync + 'static;
+
+    /// Process startup only. Idempotent, forward-only, and
+    /// backward-compatible. Runs once before any `create`.
+    async fn provision(&self, cfg: &Value) -> Result<(), ServiceError> { Ok(()) }
+
+    /// Construct the runtime instance. Never migrates; may verify
+    /// the schema is compatible and fail if it is not.
+    async fn create(&self, cfg: &Value, ctx: &ServiceCtx)
+        -> Result<Service<Self::Service>, ServiceError>;
+
+    /// Side-effect-free: no connection, no migration.
+    fn validate_config(&self, cfg: &Value) -> Result<(), ServiceError>;
+
+    fn policy(&self, cfg: &Value) -> ServicePolicy;
+
+    /// Unchanged if the canonical fingerprint matches, else Restart.
+    /// The fingerprint includes the registered type and factory
+    /// identity. Key order does not matter.
+    fn classify_change(&self, old: &Value, new: &Value) -> ConfigChange;
+}
+
+pub enum ConfigChange { Unchanged, Restart }
+```
+
+- **Startup:** `provision` runs for every declared service, under
+  `startup_deadline`, before any `create`. `create` then runs only
+  for services named by `filters[].service`.
+- **Failure policy:** a referenced service that fails to provision or
+  construct is fatal. An unreferenced service that fails to provision
+  is logged and left unprovisioned; referencing it later is
+  restart-required.
+- **Multi-instance:** every process start is a startup. `provision`
+  is serialized by a service-defined lock (e.g. a database advisory
+  lock) and is idempotent, forward-only, and backward-compatible, so
+  old instances keep serving. A schema newer than the binary expects
+  refuses startup.
+- **Reload:** never provisions. `Unchanged` reuses; `Restart` calls
+  `create` only. A reload that adds a **new** service declaration is
+  restart-required; a reload that references an already-declared
+  service is fine because it was provisioned at startup.
+- **Credentials:** rotation is service-defined. `classify_change` may
+  stat or hash the credential source and return `Restart`; core does
+  not track credentials.
+
 #### Policy
 
 Core provides the mechanics; the service creator defines the rules,
@@ -397,22 +488,23 @@ and the operator can override them per instance.
 
 ```rust
 pub struct ServicePolicy {
-    pub startup: StartupFailure,       // Fatal | SkipIfUnreferenced
-    pub readiness: ReadinessImpact,    // Gate | Advisory
-    pub startup_deadline: Duration,    // default 30s
-    pub stop_deadline: Duration,       // default 10s
-    pub stop_progress_grace: Duration, // default 5s
+    pub readiness: ReadinessImpact,          // Gate | Advisory
+    pub startup_deadline: Duration,          // default 30s
+    pub stop_deadline: Duration,             // default 10s
+    pub stop_progress_grace: Duration,       // default 5s
+    pub max_overlapping_instances: usize,    // default 2
 }
 ```
 
-- `startup: fatal` (default): an `Err` from `create` fails startup.
-- `startup: skip_if_unreferenced`: a service that no
-  `filters[].service` in the same config names (known statically
-  before build) is logged and omitted if it fails to construct.
 - A service may start `Degraded` by returning an instance whose
   health is `Degraded` (lazy connect, backend down).
-- `readiness: gate`: `Degraded` fails `/ready`.
-- `readiness: advisory`: `Degraded` is visible in admin only.
+- `readiness: gate`: a stale or `Degraded` state fails `/ready`
+  under `admin.readiness: services`.
+- `readiness: advisory`: visible in admin only.
+- `max_overlapping_instances`: current + retiring instances allowed
+  for one service in this process. Exceeding it rejects the reload
+  with `ServiceError::OverlapLimit`; the config watcher's existing
+  pending-retry loop retries it.
 
 #### Object-safe factories
 
@@ -421,46 +513,49 @@ trait object directly. `ErasedFactory` plus a blanket impl provides
 the object-safe seam.
 
 ```rust
-pub trait ServiceFactory: Send + Sync + 'static {
-    type Service: Send + Sync + 'static;
-
-    async fn create(&self, cfg: &Value)
-        -> Result<Service<Self::Service>, ServiceError>;
-
-    /// Side-effect-free: no connection, no migration.
-    fn validate_config(&self, cfg: &Value) -> Result<(), ServiceError>;
-
-    fn policy(&self, cfg: &Value) -> ServicePolicy;
-
-    /// Default: Unchanged if canonical fingerprints are equal, else
-    /// Restart. Key order does not matter.
-    fn classify_change(&self, old: &Value, new: &Value) -> ConfigChange;
-
-    /// Only for InPlace. `service` is the live instance; use interior
-    /// mutability. Validate before mutating; `Err` must leave it
-    /// unchanged.
-    async fn reload(&self, service: &Arc<Self::Service>, new: &Value)
-        -> Result<(), ServiceError>;
+pub(crate) trait ErasedFactory: Send + Sync + 'static {
+    async fn provision_erased(&self, cfg: &Value) -> Result<(), ServiceError>;
+    async fn create_erased(&self, cfg: &Value, ctx: &ServiceCtx)
+        -> Result<ErasedService, ServiceError>;
+    fn validate_erased(&self, cfg: &Value) -> Result<(), ServiceError>;
+    fn policy_erased(&self, cfg: &Value) -> ServicePolicy;
+    fn classify_erased(&self, old: &Value, new: &Value) -> ConfigChange;
+    fn type_name(&self) -> &'static str;
+    fn factory_id(&self) -> &'static str;
 }
 
-pub enum ConfigChange { Unchanged, InPlace, Restart }
+pub struct ServiceFactoryRegistry {
+    factories: HashMap<&'static str, Box<dyn ErasedFactory>>,
+}
 ```
 
-`ServiceFactoryRegistry` stores `Box<dyn ErasedFactory>`. The erased
-service holds the type-erased instance for reference binding, the
-cached health probe, and the stop closure.
+```rust
+pub(crate) struct ErasedService {
+    any: Arc<dyn Any + Send + Sync>, // downcast when binding a reference
+    probe: Arc<dyn Fn() -> HealthSnapshot + Send + Sync>,
+    stop: Box<dyn Fn(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>,
+    type_id: TypeId,
+    type_name: &'static str,
+    factory_id: &'static str,
+    config: Value,         // for classify_change; never rendered
+    policy: ServicePolicy,
+    cleanup: CleanupScope,
+    leases: AtomicUsize,
+    retired: AtomicBool,
+    drained: Notify,
+}
+```
 
-`ErasedFactory::reload_erased` downcasts the erased instance and
-calls this. An in-place change must not require a filter rebuild.
-
-The `reload` contract is validate-and-prepare before mutate: if it
-returns `Err`, the live instance must be unchanged.
+`erase` captures the instance in the probe and stop closures. It
+retains the declared config for change classification, the resolved
+policy for readiness and admin, and the concrete `TypeId` and type
+name for reference binding.
 
 #### Service runtime
 
 The registry owns one dedicated OS thread running a multi-thread
-Tokio runtime (two workers) for its lifetime. It hosts `create`,
-`reload`, health probes, and retire tasks under a task tracker.
+Tokio runtime (two workers) for its lifetime. It hosts `provision`,
+`create`, health probes, and retire tasks under a task tracker.
 
 `prepare()` is async and runtime-agnostic: it spawns work on the
 service runtime and awaits it on the caller's runtime. CLI startup
@@ -468,76 +563,126 @@ uses `runtime.block_on(prepare(...))`; reload and embeddings use
 `prepare(...).await`. There is no `blocking_recv` and no nested
 `block_on`.
 
-#### Generations, leases, and retirement
+#### Instances, leases, and retirement
 
-Each committed configuration is a generation: a name-to-service map
-plus a live-pipeline counter. Every filter pipeline that uses a
-service carries a lease; dropping the pipeline drops the lease.
+A service instance is the unit of lifetime. Every holder acquires a
+lease; the instance stops when the last lease drops.
 
 ```rust
-pub struct ServiceGeneration(Arc<GenerationState>);
+pub struct ServiceLease {
+    instance: Arc<ErasedService>,
+}
+
+impl ServiceLease {
+    pub(crate) fn acquire(instance: &Arc<ErasedService>) -> Self {
+        instance.leases.fetch_add(1, Ordering::AcqRel);
+        Self { instance: Arc::clone(instance) }
+    }
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        if self.instance.leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.instance.drained.notify_waiters();
+        }
+    }
+}
+```
+
+A pipeline that uses a service carries a `ServiceLeaseExtension`
+holding one `ServiceLease` per service it uses. The extension is a
+no-op `PipelineExtension` attached at activation. `FilterPipeline`
+owns its extensions and drops them only after the last in-flight
+request releases the pipeline `Arc`, so the lease fires exactly at
+pipeline drain. A pipeline-supervised task that holds a `ServiceRef`
+across an await acquires its own lease for the task's lifetime; the
+lease covers task completion, not just pipeline drop.
+
+Retirement: when a generation is replaced, every instance not reused
+by the candidate is marked retired. A retire task stops it immediately
+if its leases are already zero; otherwise it waits for the count to
+reach zero, then runs `cleanup.shutdown` and `stop` under
+`stop_deadline`. Instances reused across generations are excluded;
+their leases are held by the pipelines of both generations, so a long
+request on an older generation keeps the instance alive.
+`Arc::strong_count` is never consulted.
+
+#### Combined generation
+
+Services, listener pipelines, and usage publish as one generation.
+
+```rust
+pub struct Generation(Arc<GenerationState>);
 
 pub(crate) struct GenerationState {
     id: u64,
     services: HashMap<String, Arc<ErasedService>>,
-    /// service name -> listener pipelines holding a lease
+    pipelines: HashMap<String, Arc<FilterPipeline>>, // listener -> pipeline
+    /// service name -> listener pipelines holding it
     usage: RwLock<BTreeMap<String, BTreeSet<String>>>,
-    live_pipelines: AtomicUsize,
-    retired: AtomicBool,
-    drained: Notify,
 }
-
-pub(crate) struct ServiceLease(Arc<GenerationState>);
-
-/// Validation mode: declared name -> concrete TypeId. No instances.
-pub struct ValidationMap(HashMap<String, TypeId>);
 ```
 
-The lease is attached as a no-op `PipelineExtension`, once per
-listener pipeline and only when that pipeline recorded a service
-reference. `FilterPipeline` owns its extensions and drops them only
-after the last in-flight request releases the pipeline `Arc`, so the
-lease fires exactly at pipeline drain. No `Arc::strong_count` is
-consulted.
-
-One lease per listener pipeline covers nested work: branch filters
-are owned inline, and the iterative request router's step pipelines
-are `Arc<FilterPipeline>` owned by the IRR filter inside the
-listener pipeline. An in-flight runner holds the listener pipeline's
-`Arc`, so a step pipeline cannot outlive the lease.
+- One `ArcSwap<Generation>` is the serving snapshot.
+- Unchanged services are the same `Arc`; unchanged listeners are the
+  same `Arc<FilterPipeline>`. A config change does not recreate them.
+- Retained listeners (including removed listeners that keep serving)
+  keep their old pipeline in the new generation, so they stay in the
+  usage map.
+- `/ready`, traffic, and admin read the same generation, so readiness
+  cannot turn green before traffic moves.
+- `ListenerPipelines` becomes a view over the current generation, or
+  the protocol handlers load the generation and select their
+  listener. This is the main integration refactor.
 
 #### Registry API
 
 ```rust
+/// Validation mode: declared name -> concrete TypeId. No instances.
+pub struct ValidationMap(HashMap<String, TypeId>);
+
+struct ProvisioningState {
+    provisioned: BTreeSet<String>,
+    active_instances: BTreeMap<String, usize>,
+}
+
 pub struct ServiceRegistry {
-    current: ArcSwap<ServiceGeneration>,
+    current: ArcSwap<Generation>,
     runtime: ServiceRuntime,
     factories: ServiceFactoryRegistry,
+    provisioning: Mutex<ProvisioningState>,
 }
 
 impl ServiceRegistry {
-    /// Names/types only; no construction.
+    /// Validation mode: names/types only; no provisioning and no
+    /// construction.
     pub fn validation(cfg: &ServicesConfig, factories: &ServiceFactoryRegistry)
         -> Result<ValidationMap, ServiceError>;
 
-    /// Reuse Unchanged, apply InPlace, create Restart.
+    /// Process startup, before any `create`.
+    pub async fn provision(&self, cfg: &ServicesConfig) -> Result<(), ServiceError>;
+
+    /// Reuse Unchanged, create Restart, check overlap. Never provisions.
     pub async fn prepare(&self, cfg: &ServicesConfig)
-        -> Result<PreparedServices, ServiceError>;
+        -> Result<PreparedGeneration, ServiceError>;
 
-    /// Publish the candidate; return the previous generation.
-    pub fn commit(&self, prepared: PreparedServices) -> CommitOutcome;
+    /// Atomically publish the candidate; return the previous generation.
+    pub fn commit(&self, prepared: PreparedGeneration) -> CommitOutcome;
 
-    /// Generation-tagged metadata for admin and /ready.
+    /// Generation-tagged metadata for admin and `/ready`.
     pub fn snapshot(&self) -> ServiceSnapshot;
+
+    /// Retire the current generation on process exit.
+    pub async fn shutdown(&self, deadline: Duration);
 }
 
-pub struct PreparedServices {
-    candidate: ServiceGeneration,
+pub struct PreparedGeneration {
+    candidate: Generation,
     newly_created: Vec<Arc<ErasedService>>, // stopped on rollback
     restarted: BTreeSet<String>,
 }
 
-pub struct CommitOutcome { pub previous: Option<ServiceGeneration> }
+pub struct CommitOutcome { pub previous: Option<Generation> }
 
 pub struct ServiceSnapshot {
     pub generation: u64,
@@ -550,7 +695,9 @@ pub struct ServiceView {
     pub health: HealthSnapshot,
     pub stale: bool,
     pub policy: ServicePolicy,
+    pub generation: u64,
     pub pipelines: BTreeSet<String>,
+    pub instances: usize,
 }
 ```
 
@@ -560,28 +707,46 @@ and pipelines are unchanged.
 
 #### Reload sequencing
 
-1. `prepare(new_config)` classifies each declared service:
-   `Unchanged` reuses the same `Arc`; `InPlace` calls the factory's
-   `reload` on the existing instance; `Restart` creates a new one.
-   It runs `validate_config` for every changed entry before creating.
-2. Determine which pipelines must rebuild: those whose recorded usage
-   includes a restarted service, or all pipelines when usage is
-   unknown.
-3. Build the affected pipelines against the candidate and record
-   their service references and usage.
-4. Activate: bind every recorded reference to the candidate handle.
-   A reference to an undeclared or removed service fails the reload
-   here, before anything is published.
-5. Commit the candidate generation and mark the previous one retired.
-6. Swap the affected pipelines and publish metadata.
-7. Retire: wait for the previous generation to drain, stop the
-   services the candidate did not reuse, then drop the previous
-   generation.
+1. `prepare(new_config)`:
+   - A service name not in the provisioned set (newly declared, or
+     declared but previously failed provisioning) is
+     restart-required.
+   - `Unchanged` reuses the same `Arc`.
+   - `Restart` creates a new instance under `startup_deadline`.
+   - Every changed entry runs `validate_config` first.
+   - If the number of active instances for a service is already at
+     `max_overlapping_instances`, fail with `OverlapLimit`.
+2. Build the affected pipelines and carry forward every retained
+   listener's pipeline and usage. Check retained pipelines for
+   references to services removed by the new config; reject the
+   reload if one exists.
+3. Activate: bind every recorded reference to the candidate handle,
+   acquire an instance lease per service, and attach the pipeline's
+   `ServiceLeaseExtension`.
+4. `commit(candidate)` swaps the combined generation atomically and
+   marks non-reused instances retired.
+5. Retire tasks wait for each retired instance's leases to reach
+   zero, then cancel, drain, and stop it.
 
-An `InPlace`-only reload skips pipeline rebuild entirely. Startup is
-the same sequence without a previous generation. A failure at any
-step before commit leaves the live generation and pipelines
-untouched.
+A failure at any step before commit stops `newly_created` and leaves
+the live generation and pipelines untouched. The config watcher keeps
+a failed reload pending and retries it with backoff, so an
+`OverlapLimit` is not lost.
+
+#### Process shutdown
+
+On exit, the server stops accepting new requests, drains in-flight
+requests, then calls `ServiceRegistry::shutdown`:
+
+1. Mark every instance retired.
+2. Wait for leases up to the existing shutdown budget.
+3. Run each cleanup scope (`cancel → drain → stop`) under
+   `stop_deadline`.
+4. Bound any blocking driver close; a stop that times out does not
+   wedge process exit.
+
+A server that never reloaded still has services to stop; shutdown is
+not a reload-only path.
 
 #### Validation mode
 
@@ -590,18 +755,18 @@ which builds real filters with empty registries.
 
 - `ServiceRegistry::validation(config, factories)` returns a
   `ValidationMap` and calls `validate_config` per instance. It does
-  not call `create`.
+  not call `provision` or `create`.
 - `reference::<T>(name)` checks that the name is declared and the
   type matches, then returns an unbound `ServiceRef<T>`.
 - Filters are constructed but never activated, so no handle is bound.
-- `--dump` redacts `services:` with the same sensitive-field
-  mechanism used for filter configs.
+- `--dump` renders only core-owned service fields (`type`, policy,
+  deadlines) and omits factory-owned config.
 
 #### Health, readiness, and admin
 
 Health is a cached observation, not a live probe. Services that need
-a reachability check run a probe loop on the service runtime and
-publish `(ServiceHealth, observed_at)`. `health()` reads that
+a reachability check run a probe loop through `ServiceCtx::spawn` and
+publish `(ServiceHealth, observed_at, epoch)`. `health()` reads that
 snapshot and never blocks.
 
 `/ready` gains a third `ReadinessMode` alongside the existing
@@ -617,29 +782,39 @@ pub enum ReadinessMode {
 ```
 
 In `services` mode, a `Degraded` service whose policy is
-`readiness: gate` fails `/ready`; `advisory` services never do.
-`serving` and `upstreams` keep their current behavior and ignore
-services. A combined `all` mode is a possible follow-on.
+`readiness: gate` fails `/ready`; `advisory` services never do. A
+snapshot older than `health_max_age` is treated as not ready, so a
+stalled probe cannot keep the proxy green. `serving` and `upstreams`
+keep their current behavior and ignore services. A combined `all`
+mode is a possible follow-on.
 
 The readiness handler reads the current generation snapshot (the
 same value the admin endpoint renders) and never acquires a handle
-or a lease. It sees the cached `HealthSnapshot`, so `/ready` stays
-non-blocking.
-
-This is separate from the Pingora/hyper required-services startup
-gate, which is not changed.
+or a lease. This is separate from the Pingora/hyper
+required-services startup gate, which is not changed.
 
 Admin exposes `GET /api/services` with a generation-tagged snapshot:
-name, type, state, reason, `observed_at`, stale flag, readiness,
-generation id, and the pipelines that use it. The snapshot copies
-owned values out of the current generation under an `ArcSwap` load
-guard. It never binds a reference, clones a handle, or takes a
-lease. A service removed by a reload can therefore be stopped while
-an admin request is in flight; the response is coherent for the
-generation it read.
+name, type, state, fixed reason code, `observed_at`, stale flag,
+readiness, generation id, active instance count, and the pipelines
+that use it. The snapshot copies owned values out of the current
+generation under an `ArcSwap` load guard. It never binds a
+reference, clones a handle, or takes a lease.
 
-Metrics cover startup duration and count, stopped-by-outcome, reuse,
-in-place reload, and current state per service.
+`Degraded` carries a fixed reason code, not a factory error string:
+
+```rust
+pub enum ServiceReason {
+    BackendUnreachable,
+    CredentialsRejected,
+    ProbeStale,
+    ShuttingDown,
+    Other,
+}
+```
+
+Metrics cover startup/provision duration and count,
+stopped-by-outcome, reuse, restart-blocked, active instances per
+service, and current state.
 
 #### Build context
 
@@ -662,7 +837,7 @@ pub struct PipelineBuildState<'a> {
     pub outbound_depth: usize,
     pub instance_budget: &'a Cell<usize>,
     pub branch_budget: &'a Cell<usize>,
-    pub service_refs: &'a RefCell<Vec<ErasedRef>>,
+    pub(crate) service_refs: &'a RefCell<Vec<ErasedRef>>,
     pub usage: &'a RefCell<BTreeSet<String>>,
 }
 ```
@@ -671,16 +846,12 @@ pub struct PipelineBuildState<'a> {
 `PipelineBuildState` owns the per-build mutable state that
 `ChainBindingContext` carries today (resolution stack, budgets,
 outbound depth, insecure options) plus service references and usage.
-`ServiceBuildView` resolves references against a live generation or
-the validation map. `ErasedRef` is the type-erased binder recorded
-for activation: it captures the reference's slot and downcasts the
-service when bound.
 
 ```rust
 pub struct ServiceBuildView<'a> { mode: BuildMode<'a> }
 
 enum BuildMode<'a> {
-    Live(&'a ServiceGeneration),
+    Live(&'a Generation),
     Validation(&'a ValidationMap),
 }
 
@@ -716,17 +887,17 @@ The build returns a `PreparedPipeline`; the transient
 and activation consumes it.
 
 ```rust
-pub struct PreparedPipeline {
-    pub listener: Arc<str>,
-    pub pipeline: FilterPipeline,
+pub(crate) struct PreparedPipeline {
+    pub listener: String,
+    pub pipeline: Arc<FilterPipeline>,
     pub refs: Vec<ErasedRef>,
 }
 ```
 
 Activation walks the recorded binders and fills each slot; binding is
-idempotent. Once every binder succeeds, it records
-`usage[service].insert(listener)` for each reference and attaches the
-pipeline lease, incrementing `live_pipelines`.
+idempotent. Once every binder succeeds, it acquires an instance
+lease per service, records `usage[service].insert(listener)`, and
+attaches the pipeline lease extension.
 
 #### Public API compatibility
 
@@ -743,9 +914,10 @@ pipeline lease, incrementing `live_pipelines`.
 Nothing in this proposal requires removing or changing the signature
 of an existing public registration method. Adding
 `ReadinessMode::Services` is a public enum variant; no current
-consumer in `ai` or `extproc` matches on the enum, so it is
-additive today. Consider marking the enum `#[non_exhaustive]` before
-the next variant.
+consumer in `ai` or `extproc` matches on the enum, so it is additive
+today. Embedders with an exhaustive match on `ReadinessMode` must
+handle the new variant; consider marking the enum
+`#[non_exhaustive]` before the next variant.
 
 #### Config, bounds, and credentials
 
@@ -754,12 +926,12 @@ services:
   startup_deadline: 30s
   stop_deadline: 10s
   health_max_age: 30s
+  max_overlapping_instances: 2
   instances:
     pg_pool:main:
       type: pg_pool
       policy:
         readiness: gate
-        startup: fatal
         startup_deadline: 60s
         stop_deadline: 60s
       max_connections: 50
@@ -776,18 +948,23 @@ filters:
 
 Core validates name syntax, that `type` is registered, that every
 `filters[].service` resolves, and that deadlines and policy values
-are valid. Top-level `startup_deadline` and `stop_deadline` are
-defaults; a per-instance `policy` block overrides them. The factory
-validates its own fields, including `max_connections` (at least 1
-and at most the existing ceiling used for clusters and listeners).
+are valid. Top-level values are defaults; a per-instance `policy`
+block overrides them. The factory validates its own fields,
+including `max_connections` (at least 1 and at most the existing
+ceiling used for clusters and listeners).
 
 `credentials` is an example of a factory-defined field: core passes
 the instance config through unchanged and does not parse it.
 Credentials follow the existing filter convention: an `env_var` or
 file indirection read by the factory. Core never stores or resolves
-them, `--dump` redacts `services:`, and admin never renders config.
-There is no global cap across services, same as clusters and
-listeners today; configuration is operator-trusted.
+them, and `--dump` omits factory-owned config. The broader
+filter-config redaction gap is a separate cross-core proposal.
+
+The overlap bound is per process, not a cluster-wide guarantee.
+Plan for `max replicas (including rollout surge) ×
+max_overlapping_instances × max_connections`, plus config-propagation
+skew. A hard global connection cap needs an external limiter; it is
+out of scope.
 
 #### Tenancy and reconciliation
 
@@ -801,77 +978,86 @@ them as-is for now and migrate them onto the lease and policy model
 later. 00099 owns the scoped, tenant-aware storage façade over a
 service's connectivity.
 
-Core ships only a test-only service that exercises startup, reuse,
-in-place change, restart, drain, and hung stop. Rollout is additive:
+Core ships only a test-only service that exercises provisioning,
+startup, reuse, restart, drain, and hung stop. Rollout is additive:
 no `services:` section means no registry and no behavior change.
 
 ### Architecture Decision Record
 
-1. **Retirement is lease-driven.** A retired generation stops its
-   exclusive services only after the last pipeline lease drops.
+1. **Instance leases.** Every holder (pipeline or task) takes a lease
+   on the service instance; it stops when the last lease drops.
    `Arc::strong_count` is never used.
 2. **Two-phase binding.** Filters hold `ServiceRef<T>`; the server
    binds it at activation. This keeps validation side-effect-free.
 3. **Lifecycle is a capability, not a trait on the domain type.**
-   Filters cannot stop a shared service because no such method
-   exists.
+   Filters cannot invoke the registry's stop callback.
 4. **Policy is service-defined and operator-overridable.** Core
-   supplies startup, readiness, stop deadline, and progress grace.
-5. **`/ready` gains a `services` mode.** Under
-   `admin.readiness: services`, a `Degraded` gate service fails
-   readiness; advisory ones never do. `serving` and `upstreams`
-   are unchanged.
-6. **Change classification is service-defined.** Unchanged reuses,
-   in place reloads, restart recreates and rebuilds affected
-   pipelines. The default is conservative.
-7. **Stop is progress-aware.** A slow drain is extended; a hung stop
-   is abandoned and counted.
-8. **Service runtime is a dedicated multi-thread runtime.** `create`
-   and `reload` must be cancellation-safe.
-9. **Placement.** The registry lives in `ServerState` alongside the
-   preserved registries, not parallel to `FilterRegistry`.
-10. **Compatibility.** Private variants may be replaced; public
+   supplies readiness, deadlines, and the overlap bound.
+5. **`/ready` gains a `services` mode.** Stale or degraded gate
+   services fail readiness; advisory ones never do.
+6. **No in-place change.** The factory classifies `unchanged` or
+   `restart`; a restart is a new instance and a rebuilt pipeline.
+7. **Startup-only provisioning.** `provision` runs once per process
+   before `create`, is serialized and forward-only, and never runs on
+   reload. `create` never migrates.
+8. **Combined generation.** Services, listener pipelines, and usage
+   publish as one snapshot; unchanged objects are reused by `Arc`.
+9. **Cleanup scope.** Probes and background tasks are created inside
+   a registry-owned scope and cannot outlive rollback or retirement.
+10. **Shutdown is explicit.** The current generation is retired on
+    process exit with the same deadlines as a reload.
+11. **Compatibility.** Private variants may be replaced; public
     registration methods stay as wrappers.
-11. **Additive rollout.** No `services:` section, no behavior change.
-12. **ENH-099 layering.** Service is gateway-global connectivity;
+12. **Additive rollout.** No `services:` section, no behavior change.
+13. **Overlap bound is per process.** Reject on overflow; the watcher
+    retries. A global cap needs an external limiter.
+14. **ENH-099 layering.** Service is gateway-global connectivity;
     storage scoping and tenancy live in the 00099 façade.
 
 ### Open Questions
 
 - A total bootstrap deadline across all services is deferred.
-- Should unreferenced services be constructed at all? Building only
-  referenced names would remove the `skip_if_unreferenced` policy.
 - Which release migrates the existing core registries onto this
   model?
 - Is a second worker thread enough for the service runtime, or must
   its size be configurable?
 - Should the registry retain retired generations for admin history?
+- Should the config watcher wake on instance drain instead of waiting
+  for the next backoff tick?
+- Is a global connection cap needed, or is the documented per-process
+  budget plus an external limiter sufficient?
 
 ### Test Plan
 
+- Provisioning runs for every declared service at startup; only
+  referenced services are constructed.
+- A newly declared service on reload is restart-required.
+- A referenced provision/create failure is fatal; an unreferenced
+  provision failure warns and leaves it unprovisioned.
 - Unchanged service across reload: the handle target is `Arc::ptr_eq`.
-- In-place change: same instance, `reload` called, no pipeline
-  rebuild.
-- Restart change: new instance; the old `stop` runs only after the
-  old pipelines drain.
-- Removed service: `stop` after drain, not before.
+- Restart change: new instance; the old `stop` runs only after every
+  lease drops.
+- A long request on an older generation keeps a reused instance
+  alive; the instance is not stopped when the newer generation
+  drains.
+- Removed service: `stop` after every lease drops, not before.
 - Added service: available to the new pipeline, never the old.
-- Undeclared or unresolved `filters[].service`: reload rejected,
-  live state unchanged.
-- Startup error with `fatal` fails; with `skip_if_unreferenced` and
-  no reference, startup succeeds.
-- `admin.readiness: services` plus `Degraded` plus
-  `readiness: gate` fails `/ready`; `advisory` does not.
-- `admin.readiness: serving` and `upstreams` ignore services.
-- Stop: a progressing drain is extended; a hung stop is abandoned,
-  counted, and does not block exit.
-- `--validate` and `--dump`: no connection attempt, no migration, a
+- A retained listener's usage and pipeline carry forward.
+- A retained listener referencing a removed service rejects the
+  reload.
+- Pipeline-supervised task holding a `ServiceRef` keeps its instance
+  lease until task completion.
+- Cleanup scope: a probe or background task is cancelled and drained
+  on rollback and retirement.
+- Shutdown: the current generation retires with bounded stops.
+- Combined generation: `/ready`, traffic, and admin observe one
+  generation; readiness cannot lead traffic.
+- Overlap bound: reload rejected at the limit; the watcher retries
+  and succeeds after drain.
+- Probe stale beyond `health_max_age` fails gate readiness.
+- `--validate`/`--dump`: no provision, no connection, no migration; a
   dangling reference is rejected.
-- `--dump` redacts `services:` credentials.
+- `--dump` omits factory-owned service config.
+- `/api/services` uses fixed reason codes and never renders config.
 - No `services:` section: behavior is identical to today.
-- A reference to the wrong concrete type is rejected at build time.
-- Activating the same reference twice is a no-op.
-- A listener pipeline with a branch or IRR step pipeline keeps the
-  service generation alive until the request finishes.
-- Build while a previous generation is still draining.
 - The test-only core service drives all of the above.
