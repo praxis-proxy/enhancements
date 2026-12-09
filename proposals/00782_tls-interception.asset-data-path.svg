@@ -1,0 +1,444 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="2090" viewBox="0 0 1500 2090" role="img" aria-labelledby="i782-title i782-desc" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif">
+  <title id="i782-title">Issue 782 plan: TLS interception on the forward-proxy data path in Praxis</title>
+  <desc id="i782-desc">At listener load, Praxis reads a new interception config block, loads the interception CA and leaf minter, merges the origin trust roots, and builds an inner HttpProxy. Per CONNECT, the request runs the existing CONNECT pipeline and destination gate, then a new interception decision splits the path. A passthrough tunnel is the unchanged opaque relay. An intercepted tunnel is resolved without dialing, pumped into an in-memory duplex, sent by its port to TLS termination with a minted certificate or straight to HTTP, wrapped as an InterceptedStream, and served by the inner HTTP session; each decrypted request is checked against the CONNECT host, runs the listener pipeline, is pinned to the CONNECT destination whatever route the pipeline picked, and is re-encrypted to a verified origin. Both paths meet at tunnel close. Added stages are green, changed stages amber, unchanged stages gray; dashed boxes are built once at listener load.</desc>
+
+  <style>
+    .gray  { fill: #f3f4f6; stroke: #9ca3af; stroke-width: 1; }
+    .green { fill: #e7f6ea; stroke: #15803d; stroke-width: 1.5; }
+    .amber { fill: #fff1dc; stroke: #d97706; stroke-width: 1.5; }
+    .dash  { stroke-dasharray: 6 4; }
+    .t   { font-size: 12.5px; font-weight: 700; fill: #1f2937; }
+    .s   { font-size: 11px; fill: #4b5563; }
+    .n   { font-size: 12px; fill: #374151; }
+    .m   { font-family: Menlo, 'SF Mono', Consolas, monospace; font-size: 11px; }
+    .ms  { font-family: Menlo, 'SF Mono', Consolas, monospace; font-size: 10.5px; }
+    .lg  { font-weight: 700; fill: #166534; }
+    .la  { font-weight: 700; fill: #92400e; }
+    .lk  { font-weight: 700; fill: #1f2937; }
+    .al  { font-size: 10.5px; fill: #6b7280; }
+    .alg { font-size: 10.5px; font-weight: 700; fill: #166534; }
+    .pill { fill: #fde8e8; stroke: #dc2626; stroke-width: 0.8; }
+    .pt  { font-size: 10px; font-weight: 700; fill: #b91c1c; }
+    .sec { font-size: 12px; font-weight: 700; letter-spacing: 0.6px; fill: #4b5563; }
+    .secs { font-size: 11px; fill: #6b7280; }
+    .badge { font-size: 11px; font-weight: 700; fill: #1f2937; }
+    .ag  { stroke: #6b7280; stroke-width: 1.4; fill: none; }
+    .agr { stroke: #15803d; stroke-width: 1.6; fill: none; }
+  </style>
+
+  <defs>
+    <marker id="arrow-gray" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#15803d"/>
+    </marker>
+  </defs>
+
+  <!-- Explicit background: a standalone file has no page theme to inherit. -->
+  <rect width="1500" height="2090" fill="#ffffff"/>
+
+  <!-- ======================================================================
+       Header and legend
+       ====================================================================== -->
+  <text x="46" y="42" font-size="22" font-weight="700" fill="#111827">Issue #782 plan: TLS interception on the forward-proxy data path</text>
+  <text x="46" y="66" font-size="13" fill="#4b5563">One HTTP/1.1 CONNECT through a forward-proxy listener on the Pingora backend, with the new tunnel-interception cargo feature on. Stages run top to bottom.</text>
+  <text x="46" y="84" font-size="13" fill="#4b5563">A tunnel the decision passes through stays the opaque relay from #1479. An intercepted one is decrypted, run through the listener's pipeline, and re-encrypted to the origin.</text>
+
+  <g font-size="12" fill="#374151">
+    <rect x="46" y="98" width="24" height="14" rx="3" class="gray"/>
+    <text x="78" y="109">unchanged (or reused as is)</text>
+    <rect x="262" y="98" width="24" height="14" rx="3" class="green"/>
+    <text x="294" y="109">added by the plan: a new stage</text>
+    <rect x="500" y="98" width="24" height="14" rx="3" class="amber"/>
+    <text x="532" y="109">changed by the plan: an existing stage, modified</text>
+    <rect x="850" y="98" width="24" height="14" rx="3" fill="#ffffff" stroke="#6b7280" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="882" y="109">dashed: built once at listener load, not per request</text>
+    <rect x="1190" y="97" width="30" height="16" rx="8" class="pill"/>
+    <text x="1205" y="109" text-anchor="middle" class="pt">421</text>
+    <text x="1228" y="109">what the stage can answer with</text>
+  </g>
+
+  <!-- ======================================================================
+       At listener load
+       ====================================================================== -->
+  <text x="46" y="150" class="sec">AT LISTENER LOAD</text>
+  <text x="186" y="150" class="secs">once per listener, before any request</text>
+  <text x="982" y="150" class="sec">HOW THE PLAN CHANGES EACH STAGE</text>
+
+  <!-- A: config (changed) -->
+  <rect x="46" y="162" width="890" height="46" rx="8" class="amber dash"/>
+  <circle cx="72" cy="185" r="11" fill="#ffffff" stroke="#d97706" stroke-width="1.5"/>
+  <text x="72" y="189" text-anchor="middle" class="badge">A</text>
+  <text x="491" y="181" text-anchor="middle" class="t">Config load and validation</text>
+  <text x="491" y="199" text-anchor="middle" class="s"><tspan class="ms">forward_proxy.interception</tspan> block, with its <tspan class="ms">tls</tspan> sub-block (praxis-core)</text>
+
+  <!-- B: CA and minter (added) -->
+  <rect x="46" y="226" width="890" height="46" rx="8" class="green dash"/>
+  <circle cx="72" cy="249" r="11" fill="#ffffff" stroke="#15803d" stroke-width="1.5"/>
+  <text x="72" y="253" text-anchor="middle" class="badge">B</text>
+  <text x="491" y="245" text-anchor="middle" class="t">Interception CA and leaf minter</text>
+  <text x="491" y="263" text-anchor="middle" class="s">praxis-tls · CA checked once · one P-256 leaf key · leaf cache by host</text>
+
+  <!-- C: origin trust roots (added) -->
+  <rect x="46" y="290" width="890" height="46" rx="8" class="green dash"/>
+  <circle cx="72" cy="313" r="11" fill="#ffffff" stroke="#15803d" stroke-width="1.5"/>
+  <text x="72" y="317" text-anchor="middle" class="badge">C</text>
+  <text x="491" y="309" text-anchor="middle" class="t">Origin trust roots</text>
+  <text x="491" y="327" text-anchor="middle" class="s">platform roots + <tspan class="ms">upstream_ca_bundle</tspan>, merged into one list</text>
+
+  <!-- D: inner HttpProxy (added) -->
+  <rect x="46" y="354" width="890" height="46" rx="8" class="green dash"/>
+  <circle cx="72" cy="377" r="11" fill="#ffffff" stroke="#15803d" stroke-width="1.5"/>
+  <text x="72" y="381" text-anchor="middle" class="badge">D</text>
+  <text x="491" y="373" text-anchor="middle" class="t">Inner HttpProxy</text>
+  <text x="491" y="391" text-anchor="middle" class="s">built in <tspan class="ms">wire_service</tspan> · same pipeline <tspan class="ms">ArcSwap</tspan> · CONNECT refused</text>
+
+  <!-- ======================================================================
+       Per CONNECT: shared front of the path
+       ====================================================================== -->
+  <text x="46" y="436" class="sec">PER CONNECT REQUEST</text>
+  <text x="226" y="436" class="secs">an HTTP/1.1 CONNECT host:port on a forward-proxy listener</text>
+
+  <rect x="46" y="450" width="890" height="46" rx="8" class="gray"/>
+  <text x="491" y="469" text-anchor="middle" class="t">Client connection</text>
+  <text x="491" y="487" text-anchor="middle" class="s">TCP accept · listener TLS when the proxy itself is HTTPS</text>
+
+  <rect x="46" y="514" width="890" height="46" rx="8" class="gray"/>
+  <text x="491" y="533" text-anchor="middle" class="t">HTTP session (Pingora fork 0.11.4)</text>
+  <text x="491" y="551" text-anchor="middle" class="s">parses the CONNECT head; CONNECT is admitted only on forward-proxy listeners</text>
+
+  <rect x="46" y="578" width="890" height="46" rx="8" class="gray"/>
+  <text x="491" y="597" text-anchor="middle" class="t">Pipeline snapshot and <tspan class="m" font-size="12px">request_filter</tspan> dispatch</text>
+  <text x="491" y="615" text-anchor="middle" class="s"><tspan class="ms">ArcSwap</tspan> load pinned for the request · CONNECT → <tspan class="ms">connect::handle</tspan></text>
+
+  <rect x="46" y="642" width="890" height="46" rx="8" class="gray"/>
+  <text x="491" y="661" text-anchor="middle" class="t">CONNECT pipeline (from #1479)</text>
+  <text x="491" y="679" text-anchor="middle" class="s">inbound admission · request-head phase · request filters (<tspan class="ms">ip_acl</tspan>, <tspan class="ms">policy</tspan>) · empty-body end of stream</text>
+  <rect x="854" y="651" width="72" height="16" rx="8" class="pill"/>
+  <text x="890" y="663" text-anchor="middle" class="pt">403 · filter</text>
+
+  <rect x="46" y="706" width="890" height="46" rx="8" class="gray"/>
+  <text x="491" y="725" text-anchor="middle" class="t">Destination gate</text>
+  <text x="491" y="743" text-anchor="middle" class="s"><tspan class="ms">allow_destinations</tspan> host and port rules</text>
+  <rect x="894" y="715" width="32" height="16" rx="8" class="pill"/>
+  <text x="910" y="727" text-anchor="middle" class="pt">403</text>
+
+  <!-- R6: interception decision (added) -->
+  <rect x="46" y="770" width="890" height="58" rx="8" class="green"/>
+  <text x="491" y="790" text-anchor="middle" class="t">Interception decision</text>
+  <text x="491" y="808" text-anchor="middle" class="s">port listed? → most specific <tspan class="ms">intercept</tspan> or <tspan class="ms">passthrough</tspan> rule → <tspan class="ms">default</tspan> · uses A</text>
+  <text x="491" y="822" text-anchor="middle" class="s">an IP-literal destination matches no host rule, so <tspan class="ms">default</tspan> decides; its leaf gets an IP SAN</text>
+
+  <g marker-end="url(#arrow-gray)">
+    <line x1="491" y1="496" x2="491" y2="514" class="ag"/>
+    <line x1="491" y1="560" x2="491" y2="578" class="ag"/>
+    <line x1="491" y1="624" x2="491" y2="642" class="ag"/>
+    <line x1="491" y1="688" x2="491" y2="706" class="ag"/>
+    <line x1="491" y1="752" x2="491" y2="770" class="ag"/>
+  </g>
+  <text x="499" y="509" class="al">bytes</text>
+  <text x="499" y="573" class="al">CONNECT head</text>
+  <text x="499" y="637" class="al">pinned pipeline</text>
+  <text x="499" y="701" class="al">approved</text>
+  <text x="499" y="765" class="al">allowed destination</text>
+
+  <!-- ======================================================================
+       Lane panels
+       ====================================================================== -->
+  <rect x="30" y="858" width="352" height="1086" rx="12" fill="#fafafa" stroke="#e5e7eb"/>
+  <rect x="572" y="858" width="380" height="1086" rx="12" fill="#f5fbf6" stroke="#b9dfc2"/>
+
+  <text x="206" y="882" text-anchor="middle" class="sec">PASSTHROUGH</text>
+  <text x="206" y="898" text-anchor="middle" class="secs">opaque tunnel, unchanged from #1479</text>
+  <text x="762" y="882" text-anchor="middle" class="sec" fill="#166534" style="fill:#166534">INTERCEPT</text>
+  <text x="762" y="898" text-anchor="middle" class="secs" style="fill:#166534">new: decrypt or parse, run the pipeline, re-encrypt</text>
+
+  <line x1="206" y1="828" x2="206" y2="858" class="ag" marker-end="url(#arrow-gray)"/>
+  <text x="214" y="848" class="al">passthrough</text>
+  <line x1="762" y1="828" x2="762" y2="858" class="agr" marker-end="url(#arrow-green)"/>
+  <text x="770" y="848" class="alg">intercept</text>
+
+  <!-- ======================================================================
+       Passthrough lane (unchanged)
+       ====================================================================== -->
+  <rect x="46" y="912" width="320" height="52" rx="7" class="gray"/>
+  <text x="58" y="933" class="t">Resolve and guarded dial</text>
+  <text x="58" y="951" class="s">bounded resolver · private-IP guard · TCP</text>
+  <rect x="324" y="921" width="32" height="16" rx="8" class="pill"/>
+  <text x="340" y="933" text-anchor="middle" class="pt">502</text>
+
+  <rect x="46" y="992" width="320" height="52" rx="7" class="gray"/>
+  <text x="58" y="1013" class="t">Response filters on the 200</text>
+  <text x="58" y="1031" class="s">header edits; a refusal answers instead</text>
+
+  <rect x="46" y="1072" width="320" height="52" rx="7" class="gray"/>
+  <text x="58" y="1093" class="t">Pump: client ⇄ destination</text>
+  <text x="58" y="1111" class="s">opaque bytes · idle timeout · max duration</text>
+
+  <g marker-end="url(#arrow-gray)">
+    <line x1="206" y1="964" x2="206" y2="992" class="ag"/>
+    <line x1="206" y1="1044" x2="206" y2="1072" class="ag"/>
+    <line x1="206" y1="1124" x2="206" y2="1970" class="ag"/>
+  </g>
+  <text x="198" y="1540" transform="rotate(-90 198 1540)" text-anchor="middle" class="al">opaque bytes until the tunnel closes</text>
+
+  <!-- ======================================================================
+       Intercept lane
+       ====================================================================== -->
+  <!-- I1 resolve without dialing (changed) -->
+  <rect x="588" y="912" width="348" height="52" rx="7" class="amber"/>
+  <text x="600" y="933" class="t">Resolve and check, no dial</text>
+  <text x="600" y="951" class="s">bounded resolver · private-IP guard · no TCP yet</text>
+  <rect x="894" y="921" width="32" height="16" rx="8" class="pill"/>
+  <text x="910" y="933" text-anchor="middle" class="pt">502</text>
+
+  <!-- I2 response filters on the 200 (reused) -->
+  <rect x="588" y="992" width="348" height="52" rx="7" class="gray"/>
+  <text x="600" y="1013" class="t">Response filters on the 200 (reused)</text>
+  <text x="600" y="1031" class="s">then the Pingora fork's tunnel mode, as today</text>
+
+  <!-- I3 pump to the duplex (changed) -->
+  <rect x="588" y="1072" width="348" height="52" rx="7" class="amber"/>
+  <text x="600" y="1093" class="t">Pump: client ⇄ in-memory duplex</text>
+  <text x="600" y="1111" class="s"><tspan class="ms">tunnel.rs</tspan> as is; far end is <tspan class="ms">tokio::io::duplex</tspan></text>
+
+  <!-- I4 transport from the port (added) -->
+  <rect x="588" y="1152" width="348" height="52" rx="7" class="green"/>
+  <text x="600" y="1173" class="t">TLS port or plaintext port?</text>
+  <text x="600" y="1191" class="s">set by the port's list, never by the client's bytes</text>
+
+  <!-- I5 TLS termination (added) -->
+  <rect x="588" y="1232" width="348" height="52" rx="7" class="green"/>
+  <text x="600" y="1253" class="t">TLS termination with a minted cert</text>
+  <text x="600" y="1271" class="s">rustls · SNI = CONNECT host · http/1.1 · uses B</text>
+  <rect x="886" y="1241" width="40" height="16" rx="8" class="pill"/>
+  <text x="906" y="1253" text-anchor="middle" class="pt">alert</text>
+
+  <!-- I6 InterceptedStream (added) -->
+  <rect x="588" y="1312" width="348" height="52" rx="7" class="green"/>
+  <text x="600" y="1333" class="t"><tspan class="m" font-size="12px">InterceptedStream</tspan></text>
+  <text x="600" y="1351" class="s">IO wrapper: (TLS) stream + <tspan class="ms">TunnelMeta</tspan> + socket digest</text>
+
+  <!-- I7 inner HTTP session (added) -->
+  <rect x="588" y="1392" width="348" height="52" rx="7" class="green"/>
+  <text x="600" y="1413" class="t">Inner HTTP session</text>
+  <text x="600" y="1431" class="s"><tspan class="ms">process_new</tspan>, looped for keep-alive · uses D</text>
+
+  <!-- I8 intercepted-request dispatch (changed) -->
+  <rect x="588" y="1472" width="348" height="52" rx="7" class="amber"/>
+  <text x="600" y="1493" class="t">Intercepted-request dispatch</text>
+  <text x="600" y="1511" class="s"><tspan class="ms">request_filter</tspan> finds <tspan class="ms">TunnelMeta</tspan> · Host check</text>
+  <rect x="894" y="1481" width="32" height="16" rx="8" class="pill"/>
+  <text x="910" y="1493" text-anchor="middle" class="pt">421</text>
+
+  <!-- I9 listener pipeline on plaintext (reused) -->
+  <rect x="588" y="1552" width="348" height="52" rx="7" class="gray"/>
+  <text x="600" y="1573" class="t">Listener pipeline on plaintext (reused)</text>
+  <text x="600" y="1591" class="s">admission · head phase · request and body filters</text>
+
+  <!-- I10 upstream pinning (changed) -->
+  <rect x="588" y="1632" width="348" height="52" rx="7" class="amber"/>
+  <text x="600" y="1653" class="t">Upstream pinning</text>
+  <text x="600" y="1671" class="s">always the CONNECT destination, never a pipeline route</text>
+
+  <!-- I11 origin TLS (changed) -->
+  <rect x="588" y="1712" width="348" height="52" rx="7" class="amber"/>
+  <text x="600" y="1733" class="t">Origin connection, TLS verified</text>
+  <text x="600" y="1751" class="s">Pingora pool · TLS: SNI = CONNECT host · uses C</text>
+  <rect x="894" y="1721" width="32" height="16" rx="8" class="pill"/>
+  <text x="910" y="1733" text-anchor="middle" class="pt">502</text>
+
+  <!-- I12 response back (reused) -->
+  <rect x="588" y="1792" width="348" height="52" rx="7" class="gray"/>
+  <text x="600" y="1813" class="t">Response back through the tunnel (reused)</text>
+  <text x="600" y="1831" class="s">filters → TLS → duplex → pump → client</text>
+
+  <!-- I13 per-request logging (reused) -->
+  <rect x="588" y="1872" width="348" height="52" rx="7" class="gray"/>
+  <text x="600" y="1893" class="t">Per-request logging (reused)</text>
+  <text x="600" y="1911" class="s">one access record per decrypted request</text>
+
+  <g marker-end="url(#arrow-green)">
+    <line x1="762" y1="964" x2="762" y2="992" class="agr"/>
+    <line x1="762" y1="1044" x2="762" y2="1072" class="agr"/>
+    <line x1="762" y1="1124" x2="762" y2="1152" class="agr"/>
+    <line x1="762" y1="1204" x2="762" y2="1232" class="agr"/>
+    <line x1="762" y1="1284" x2="762" y2="1312" class="agr"/>
+    <line x1="762" y1="1364" x2="762" y2="1392" class="agr"/>
+    <line x1="762" y1="1444" x2="762" y2="1472" class="agr"/>
+    <line x1="762" y1="1524" x2="762" y2="1552" class="agr"/>
+    <line x1="762" y1="1604" x2="762" y2="1632" class="agr"/>
+    <line x1="762" y1="1684" x2="762" y2="1712" class="agr"/>
+    <line x1="762" y1="1764" x2="762" y2="1792" class="agr"/>
+    <line x1="762" y1="1844" x2="762" y2="1872" class="agr"/>
+    <line x1="762" y1="1924" x2="762" y2="1970" class="agr"/>
+  </g>
+  <g class="al">
+    <text x="770" y="982">checked address kept</text>
+    <text x="770" y="1062">200 written</text>
+    <text x="770" y="1142">client bytes</text>
+    <text x="770" y="1222">ClientHello</text>
+    <text x="770" y="1302">TLS stream</text>
+    <text x="770" y="1382">Stream</text>
+    <text x="770" y="1462">request head</text>
+    <text x="770" y="1542">Host names the CONNECT host</text>
+    <text x="770" y="1622">approved</text>
+    <text x="770" y="1702">ctx.upstream</text>
+    <text x="770" y="1782">origin answers</text>
+  </g>
+
+  <!-- Plaintext ports skip TLS termination -->
+  <path d="M588,1178 H578 V1338 H586" class="agr" marker-end="url(#arrow-green)"/>
+  <text x="567" y="1258" transform="rotate(-90 567 1258)" text-anchor="middle" class="alg">plaintext port</text>
+
+  <!-- Keep-alive loop: the next decrypted request on the same tunnel -->
+  <path d="M588,1898 H560 V1498 H586" class="agr" marker-end="url(#arrow-green)"/>
+  <text x="552" y="1698" transform="rotate(-90 552 1698)" text-anchor="middle" class="alg">next request on the tunnel (keep-alive)</text>
+
+  <!-- ======================================================================
+       Join: tunnel close (changed)
+       ====================================================================== -->
+  <rect x="46" y="1970" width="890" height="58" rx="8" class="amber"/>
+  <text x="491" y="1991" text-anchor="middle" class="t">Tunnel close</text>
+  <text x="491" y="2010" text-anchor="middle" class="s">the pump ends (client close, idle timeout or max duration), and the inner session ends with it</text>
+
+  <!-- ======================================================================
+       Margin notes: how the plan changes each stage
+       ====================================================================== -->
+  <g class="n">
+    <!-- A config -->
+    <text>
+      <tspan x="982" y="179"><tspan class="la">New config block</tspan> <tspan class="m">forward_proxy.interception</tspan>, behind the</tspan>
+      <tspan x="982" y="194"><tspan class="m">tunnel-interception</tspan> cargo feature: <tspan class="m">plaintext_ports</tspan>, <tspan class="m">default</tspan>, host rules,</tspan>
+      <tspan x="982" y="209">and a <tspan class="m">tls</tspan> sub-block (its <tspan class="m">ports</tspan>, CA, leaf validity, cache size,</tspan>
+      <tspan x="982" y="224"><tspan class="m">upstream_ca_bundle</tspan>). The list a port is in sets its transport.</tspan>
+    </text>
+
+    <!-- B minter -->
+    <text>
+      <tspan x="982" y="243"><tspan class="lg">New praxis-tls module</tspan> on the <tspan class="m">openssl</tspan> crate; <tspan class="m">rcgen</tspan> would pull in</tspan>
+      <tspan x="982" y="258"><tspan class="m">ring</tspan>, which the FIPS build forbids. Load fails unless the cert is a CA,</tspan>
+      <tspan x="982" y="273">matches its key, is unexpired, and its key file is not world-readable.</tspan>
+      <tspan x="982" y="288">One leaf key; leaves cached by host (LRU 1024) and minted off the lock.</tspan>
+    </text>
+
+    <!-- C trust roots -->
+    <text>
+      <tspan x="982" y="307"><tspan class="lg">New trust list.</tspan> Pingora swaps the system roots for a peer's CA list</tspan>
+      <tspan x="982" y="322">rather than adding to them, so the platform roots and <tspan class="m">upstream_ca_bundle</tspan></tspan>
+      <tspan x="982" y="337">are merged into one list here, once, and every intercepted origin is</tspan>
+      <tspan x="982" y="352">verified against it.</tspan>
+    </text>
+
+    <!-- D inner proxy -->
+    <text>
+      <tspan x="982" y="371"><tspan class="lg">New proxy instance.</tspan> <tspan class="m">wire_service</tspan> builds a second <tspan class="m">HttpProxy</tspan> whose</tspan>
+      <tspan x="982" y="386">handler shares the listener's pipeline <tspan class="m">ArcSwap</tspan>, so a reload reaches</tspan>
+      <tspan x="982" y="401">decrypted requests. It refuses CONNECT and skips the connection limit.</tspan>
+      <tspan x="982" y="416">One per listener: each Pingora connector loads the platform roots.</tspan>
+    </text>
+
+    <!-- R6 decision -->
+    <text>
+      <tspan x="982" y="786"><tspan class="lg">New stage.</tspan> Runs after the pipeline and <tspan class="m">allow_destinations</tspan> approve. A</tspan>
+      <tspan x="982" y="801">port in neither list passes through; otherwise the most specific <tspan class="m">intercept</tspan></tspan>
+      <tspan x="982" y="816">or <tspan class="m">passthrough</tspan> rule wins (exact over wildcard, longest suffix), else</tspan>
+      <tspan x="982" y="831"><tspan class="m">default</tspan>. Logs <tspan class="m">tunnel_interception_decision</tspan> with its reason.</tspan>
+      <tspan x="982" y="846">The port's list fixes the tunnel's transport, TLS or plaintext.</tspan>
+    </text>
+
+    <!-- I1 resolve without dialing -->
+    <text>
+      <tspan x="982" y="930"><tspan class="la">Resolve without dialing.</tspan> <tspan class="m">dial_destination</tspan> is split in two: the</tspan>
+      <tspan x="982" y="945">bounded resolver and private-IP guard still run before the 200 (502 on</tspan>
+      <tspan x="982" y="960">failure), but no TCP connection opens. The checked address goes into</tspan>
+      <tspan x="982" y="975"><tspan class="m">TunnelMeta</tspan>, so a later DNS answer cannot move decrypted requests.</tspan>
+    </text>
+
+    <!-- I3 pump -->
+    <text>
+      <tspan x="982" y="1090"><tspan class="la">Same pump, new far end.</tspan> <tspan class="m">pump()</tspan> already takes any <tspan class="m">AsyncRead + AsyncWrite</tspan>;</tspan>
+      <tspan x="982" y="1105">its far end is now one half of a <tspan class="m">tokio::io::duplex</tspan>. The idle timeout,</tspan>
+      <tspan x="982" y="1120">max duration and half-closes still govern the whole tunnel, and the</tspan>
+      <tspan x="982" y="1135">stages below run while it pumps. Cost: one extra copy per byte (unmeasured).</tspan>
+    </text>
+
+    <!-- I4 transport from the port -->
+    <text>
+      <tspan x="982" y="1170"><tspan class="lg">New stage.</tspan> The port's list picks the path; the client's bytes don't.</tspan>
+      <tspan x="982" y="1185">A TLS port goes to termination, where rustls refuses plaintext, so no</tspan>
+      <tspan x="982" y="1200">request on it, nor a secret a filter injects, reaches the origin in</tspan>
+      <tspan x="982" y="1215">cleartext. A plaintext port skips termination; TLS bytes there get 400.</tspan>
+    </text>
+
+    <!-- I5 termination -->
+    <text>
+      <tspan x="982" y="1250"><tspan class="lg">New stage.</tspan> Pingora's <tspan class="m">Acceptor::from_server_config</tspan>, one rustls config</tspan>
+      <tspan x="982" y="1265">per tunnel. Its resolver serves B's cert only when SNI is absent or names</tspan>
+      <tspan x="982" y="1280">the CONNECT host, and aborts the handshake otherwise. Offers <tspan class="m">http/1.1</tspan></tspan>
+      <tspan x="982" y="1295">only; 10 s bound. A CA rejection is logged with its alert and CA fingerprint.</tspan>
+    </text>
+
+    <!-- I6 InterceptedStream -->
+    <text>
+      <tspan x="982" y="1330"><tspan class="lg">New IO type.</tspan> Implements Pingora's <tspan class="m">IO</tspan> trait by delegating to the TLS</tspan>
+      <tspan x="982" y="1345">stream (or the plain duplex half), and carries <tspan class="m">TunnelMeta</tspan>: destination,</tspan>
+      <tspan x="982" y="1360">checked address, listener TLS identity. It reports the outer connection's</tspan>
+      <tspan x="982" y="1375">socket digest, so <tspan class="m">client_addr</tspan> and <tspan class="m">ip_acl</tspan> see the real client.</tspan>
+    </text>
+
+    <!-- I7 inner session -->
+    <text>
+      <tspan x="982" y="1410"><tspan class="lg">New.</tspan> D runs <tspan class="m">ServerApp::process_new</tspan> on the stream, called again each</tspan>
+      <tspan x="982" y="1425">time it hands the stream back for keep-alive. HTTP/1.1 only in v1: on</tspan>
+      <tspan x="982" y="1440">HTTP/2 a handler cannot reach the stream, and with it <tspan class="m">TunnelMeta</tspan>.</tspan>
+    </text>
+
+    <!-- I8 dispatch -->
+    <text>
+      <tspan x="982" y="1490"><tspan class="la">Changed dispatch.</tspan> <tspan class="m">request_filter</tspan> looks for an <tspan class="m">InterceptedStream</tspan></tspan>
+      <tspan x="982" y="1505">before the CONNECT branch. A <tspan class="m">Host</tspan> (or absolute-form authority) that does</tspan>
+      <tspan x="982" y="1520">not name the CONNECT host gets 421, so Host-based domain fronting fails.</tspan>
+      <tspan x="982" y="1535">A missing port means 443 on TLS, 80 on plaintext. <tspan class="m">execute</tspan> takes the</tspan>
+      <tspan x="982" y="1550">outer TLS peer identity from <tspan class="m">TunnelMeta</tspan>, not the minted session.</tspan>
+    </text>
+
+    <!-- I9 pipeline on plaintext (unchanged code) -->
+    <text>
+      <tspan x="982" y="1570"><tspan class="lk">Unchanged code, new traffic.</tspan> <tspan class="m">guardrails</tspan>, <tspan class="m">credential_injection</tspan> and</tspan>
+      <tspan x="982" y="1585"><tspan class="m">policy</tspan> method and path rules now see decrypted HTTPS. The pipeline already</tspan>
+      <tspan x="982" y="1600">ran once on the CONNECT, so rate limits and access logs count both.</tspan>
+    </text>
+
+    <!-- I10 pinning -->
+    <text>
+      <tspan x="982" y="1650"><tspan class="la">Pinned destination.</tspan> <tspan class="m">build_destination_upstream</tspan> targets the</tspan>
+      <tspan x="982" y="1665">CONNECT host from <tspan class="m">TunnelMeta</tspan> (TLS and SNI on a TLS port), dialed at the</tspan>
+      <tspan x="982" y="1680">checked address. A route a <tspan class="m">router</tspan> picked is discarded, since a routed</tspan>
+      <tspan x="982" y="1695">cluster could be plaintext or unverified. Absolute-form routing is unchanged.</tspan>
+    </text>
+
+    <!-- I11 origin TLS -->
+    <text>
+      <tspan x="982" y="1730"><tspan class="la">Verified against C.</tspan> For a TLS tunnel the peer carries the merged</tspan>
+      <tspan x="982" y="1745">trust list; Pingora's pool and verifier are unchanged. A certificate that</tspan>
+      <tspan x="982" y="1760">does not verify answers 502 inside the tunnel, with no option to skip.</tspan>
+      <tspan x="982" y="1775">Only a plaintext port's requests leave in plaintext, as absolute-form does.</tspan>
+    </text>
+
+    <!-- Join: tunnel close -->
+    <text>
+      <tspan x="982" y="1988"><tspan class="la">Changed records.</tspan> The <tspan class="m">tunnel_close</tspan> event and a <tspan class="m">tunnel.intercepted</tspan></tspan>
+      <tspan x="982" y="2003">filter metadata key say, on both paths, whether the tunnel was intercepted</tspan>
+      <tspan x="982" y="2018">and why. Byte counts stay the client side (TLS bytes when intercepted);</tspan>
+      <tspan x="982" y="2033">each decrypted request has already written its own access record.</tspan>
+    </text>
+  </g>
+
+  <!-- ======================================================================
+       Footer
+       ====================================================================== -->
+  <text x="46" y="2068" font-size="12" fill="#6b7280">Plan for praxis-proxy/praxis#782 against upstream main c17eea0b (2026-12-03) and Pingora fork 0.11.4. Stage order follows docs/architecture/life-of-a-request.md. Nothing here is implemented yet.</text>
+</svg>
