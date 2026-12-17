@@ -12,9 +12,9 @@ graduation_criteria:
   - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders, including composed `/ready` gating
   - Provisioning contract (migration-only, namespace-keyed, idempotent, forward-only, backward-compatible) agreed
   - Handle-owned instance lease (`ServiceHandle` RAII lease), bounded static service-to-service DAG (`MAX_SERVICE_DEPTH`), and cleanup-scope semantics agreed
-  - Single-`ArcSwap` `ServingSnapshot` (`ServiceGeneration` + listener pipelines + usage) publish agreed
+  - Single-`ArcSwap` `ServingSnapshot` (`ServiceGeneration` + listener pipelines + `ListenerMeta` + usage) publish agreed, superseding 00011's per-listener swap and backing `/api/pipelines` (00796)
   - Design of the unified build context agreed (replaces `RegisteredFilterFactory` variants; HTTP + TCP + `ExtensionContext` support; server-scoped vs per-pipeline state split)
-  - Service factory registration and CLI `--validate`/`--dump` parity integrated into `ServerComposition`
+  - Service factory registration, 00009 Async Pipeline Activation lifecycle mapping, and CLI `--validate`/`--dump` parity integrated into `ServerComposition`
   - Public registration methods (`register`, `register_with_class`, `register_chain_binding*`) preserved or deprecated with a migration path
   - Reload sequencing (resolve/plan → leaf-first topological prepare with cascading `Restart` → pipeline activate → snapshot publish → reverse-topological retire, plus `referenced_files` watch) implemented and tested
   - Validation mode resolves service references without provisioning or constructing services, and `--dump` enforces required fail-closed `ServiceFactory::redact_config` while preserving effective config round-tripping
@@ -28,8 +28,11 @@ graduation_criteria:
 experimental_exempt: true
 experimental_exempt_reason: "Core infrastructure — touches filter construction, pipeline build, server bootstrap, and ServerComposition; additive by default (no services: config = no behavior change)"
 related:
-  - 01042
-  - 00099
+  - "00009"
+  - "00011"
+  - "00099"
+  - "00796"
+  - "01042"
 stakeholders:
   - shaneutt
   - leseb
@@ -939,12 +942,12 @@ reloads. `Arc::strong_count` is never consulted.
 
 #### Service generation and serving snapshot
 
-`ServiceRegistry` stays decoupled from `praxis-protocol` and
-`ListenerPipelines` (preserving the `server → protocol → filter →
-core → tls` crate DAG) and produces an immutable `ServiceGeneration`.
-`praxis-server` owns the **single** `ArcSwap<ServingSnapshot>` so
-there is never a second `ArcSwap` on `ServiceRegistry` that could
-lead or lag traffic:
+`ServiceRegistry` stays in `praxis-filter` (preserving the `server →
+protocol → filter → core → tls` crate DAG) and produces an immutable
+`ServiceGeneration`. `ServingSnapshot` lives in `praxis-protocol` and
+`praxis-server` drives its **single** `ArcSwap<ServingSnapshot>` so
+there is never a second `ArcSwap` on `ServiceRegistry` or
+`ListenerMetaStore` that could lead or lag traffic:
 
 ```rust
 pub struct ServiceEntry {
@@ -962,6 +965,7 @@ pub struct ServingSnapshot {
     pub generation_id: u64,
     pub services: Arc<ServiceGeneration>,
     pub pipelines: HashMap<String, Arc<FilterPipeline>>, // listener -> pipeline
+    pub listener_meta: HashMap<String, ListenerMeta>,    // listener -> metadata
     /// service name -> listener names referencing it
     pub usage: BTreeMap<String, BTreeSet<String>>,
 }
@@ -972,23 +976,32 @@ impl ServingSnapshot {
 }
 ```
 
-- One `ArcSwap<ServingSnapshot>` in `praxis-server` is the sole
-  published serving state; there is no interior `RwLock` and no
-  duplicate `ArcSwap` inside `ServiceRegistry`.
+- **Supersedes [00011](00011_dynamic-configuration-reloading.md)'s
+  per-listener swap:** instead of `ListenerPipelines` storing
+  `HashMap<String, Arc<ArcSwap<FilterPipeline>>>` and
+  `reload_pipelines` swapping listeners in a loop, one
+  `ArcSwap<ServingSnapshot>` is the sole published serving state;
+  `ListenerPipelines` becomes a thin lock-free reader over
+  `ArcSwap<ServingSnapshot>` (with no separate per-listener `ArcSwap`
+  slots to retain a `ServiceLease` after `ServingSnapshot::empty` at
+  shutdown).
+- **Migrates [00796](00796_pipeline-info-admin-endpoint.md)'s `GET
+  /api/pipelines`:** `pipelines_admin` reads both `pipelines` and
+  `listener_meta` from a single `ServingSnapshot` load guard rather
+  than separate `ListenerPipelines` and `ListenerMetaStore`
+  `ArcSwap`s, eliminating cross-listener and pipeline-vs-metadata
+  tearing during reload.
 - Unchanged services reuse the same `Arc<ErasedService>` with the
   current generation's `ServicePolicy`.
 - Retained listeners (removed from YAML while still bound) carry
-  their existing `Arc<FilterPipeline>` and `usage` entries forward in
-  the new `ServingSnapshot`, and their `usage` is folded into
-  `direct_refs` so the services they hold remain live in
-  `ServiceGeneration` (active in `/ready`, visible in `/api/services`,
-  and never falsely marked draining).
-- `/ready`, traffic, and `/api/services` all load the same
-  `ServingSnapshot`, so readiness cannot lead or lag traffic.
-- `ListenerPipelines` delegates to `ServingSnapshot` (or clears any
-  per-listener `ArcSwap` slots alongside `ServingSnapshot::empty` at
-  shutdown) so no hidden pipeline slot retains a `ServiceLease` after
-  listeners stop.
+  their existing `Arc<FilterPipeline>`, `ListenerMeta`, and `usage`
+  entries forward in the new `ServingSnapshot`, and their `usage` is
+  folded into `direct_refs` so the services they hold remain live in
+  `ServiceGeneration` (active in `/ready`, visible in `/api/services`
+  and `/api/pipelines`, and never falsely marked draining).
+- `/ready`, live traffic, `/api/pipelines`, and `/api/services` all
+  load the same `ServingSnapshot`, so readiness and admin views cannot
+  lead or lag traffic.
 
 #### Registry API
 
@@ -1095,6 +1108,16 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
 `ServingSnapshot` untouched.
 
 #### Reload sequencing
+
+This 5-step sequence implements the [Async Pipeline
+Activation](https://github.com/orgs/praxis-proxy/discussions/973)
+resolve → activate → publish lifecycle required by
+[00009](00009_embeddable-server-composition.md): synchronous,
+side-effect-free resolution in Step 1 (shared identically with
+`--validate` and `--dump`), asynchronous candidate preparation and
+handle activation with reverse-order teardown on partial failure in
+Steps 2–3, single-generation `ServingSnapshot` publication (including
+retained listeners) in Step 4, and post-publish retirement in Step 5.
 
 1. **Resolve and validate (synchronous, side-effect-free):**
    - Run `ServiceRegistry::validate(services_cfg, factories)` to
@@ -1757,6 +1780,30 @@ A Gateway is owned by one tenant, so a gateway-global registry is
 safe at that boundary. Services that store per-user data scope it
 themselves; the registry provides no tenant isolation.
 
+Reconciliation across adjacent proposals:
+
+- **[00009](00009_embeddable-server-composition.md) (Embeddable Server
+  Composition):** supplies the Async Pipeline Activation lifecycle
+  `00009` deferred (`Step 1` synchronous side-effect-free resolve →
+  `Steps 2–3` async `prepare` and `PreparedPipeline::activate` with
+  `.rev()` / RAII teardown of unpublished candidate resources on
+  partial failure → `Step 4` coherent single-generation
+  `ServingSnapshot` publication preserving retained listeners).
+- **[00011](00011_dynamic-configuration-reloading.md) (Dynamic
+  Configuration Reloading) &
+  [00796](00796_pipeline-info-admin-endpoint.md) (`GET
+  /api/pipelines`):** supersedes `00011`'s per-listener
+  `ArcSwap<FilterPipeline>` swap loop with one
+  `ArcSwap<ServingSnapshot>` backing `ListenerPipelines`, and migrates
+  `GET /api/pipelines` (`pipelines_admin`) onto that snapshot so
+  `pipelines` and `listener_meta` never tear across listeners or
+  reloads.
+- **[01042](01042_filter-task-supervisor.md) (Pipeline-Scoped Filter
+  Task Supervisor):** pipeline-scoped background tasks clone
+  `ServiceRef<T>` / `ServiceHandle<T>` and automatically hold an RAII
+  `ServiceLease` until the task exits, while service-scoped tasks
+  (probes, backend TTL reapers) run under `ServiceCtx::spawn`.
+
 Today `SlowStartRegistry` uses a generation/commit/prune model across
 reloads, while `KvStoreRegistry` and `SessionStoreRegistry` are
 process-wide `DashMap`s without generation pruning. Keep all three
@@ -1817,10 +1864,13 @@ behavior change.
    `(factory_id, NamespaceKey)` targets once and never runs DDL on
    reload, while instances returning `None` remain dynamically
    addable/reloadable.
-8. **Single `ArcSwap<ServingSnapshot>`.** `ServiceRegistry` produces
-   immutable `ServiceGeneration`s with no separate `ArcSwap`;
-   `praxis-server` swaps `ServingSnapshot` (`ServiceGeneration` +
-   pipelines + usage) first and retires replaced instances afterward.
+8. **Single `ArcSwap<ServingSnapshot>` (superseding 00011 per-listener
+   swaps).** `ServiceRegistry` produces immutable `ServiceGeneration`s
+   with no separate `ArcSwap`; `praxis-server` swaps one
+   `ServingSnapshot` (`ServiceGeneration` + pipelines +
+   `listener_meta` + usage, backing `ListenerPipelines` and 00796's
+   `GET /api/pipelines` under the 00009 Async Pipeline Activation
+   contract) first and retires replaced instances afterward.
 9. **Cleanup scope and shared runtime.** Probes and backend-scoped
    tasks (e.g. TTL reapers) run under `ServiceCtx::spawn` on the
    host's serving runtime handle when available (or a configurable
@@ -1927,8 +1977,10 @@ behavior change.
   `on_stop` within the shared `shutdown_timeout_secs` budget without
   wedging exit.
 - `ServingSnapshot` and `HealthFreshness`: `/ready` (composing cluster
-  health + `gate` services), traffic, and `/api/services` observe one
-  atomic `ArcSwap<ServingSnapshot>`; state-driven `gate` services
+  health + `gate` services), live traffic (`ListenerPipelines`), `GET
+  /api/pipelines` (`pipelines` + `listener_meta`), and `GET
+  /api/services` observe one atomic `ArcSwap<ServingSnapshot>`;
+  state-driven `gate` services
   report `HealthFreshness::StateDriven` (`is_stale == false`) and stay
   ready across idle periods past `health_max_age`; a heartbeat service
   whose probe loop has not yet produced a sample reports
