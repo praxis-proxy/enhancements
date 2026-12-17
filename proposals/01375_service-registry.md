@@ -670,6 +670,7 @@ pub enum ServiceError {
     StartupFailed { name: String, reason: ServiceReason },
     OverlapLimit { name: String, max: usize },
     RestartRequired { reason: String },
+    Cancelled,
 }
 ```
 
@@ -1081,13 +1082,15 @@ impl ServiceRegistry {
 
     /// Walk `topological_refs` leaf-first: reuse Unchanged, cascade
     /// Restart across dependents, reject Restart on any service in
-    /// `retained_closure` (`RestartRequired`), and check migration
-    /// namespaces and overlap counters. Never provisions.
+    /// `retained_closure` (`RestartRequired`), check migration
+    /// namespaces and overlap counters, and race each `create` against
+    /// `cancel`. Never provisions.
     pub async fn prepare(
         &self,
         validated: ValidatedServices,
         topological_refs: &[String],
         retained_closure: &BTreeSet<String>,
+        cancel: &CancellationToken,
     ) -> Result<PreparedServiceGeneration, ServiceError>;
 
     /// Record the committed generation after `ServingSnapshot` swaps,
@@ -1138,11 +1141,12 @@ pub struct ServiceView {
 }
 ```
 
-If `prepare` or activation fails partway through, aborting
-`PreparedServiceGeneration` cancels and stops `newly_created` in
-**reverse creation order (`.rev()`, dependents before leaves)** so
-each dependent releases its upstream `ServiceHandle<B>` leases before
-`B` stops, leaving `RegistryState.committed` and the live
+If `prepare` or activation fails or is cancelled partway through,
+aborting `PreparedServiceGeneration` cancels and stops `newly_created`
+in **reverse creation order (`.rev()`, dependents before leaves,
+tracked on `retire_tasks` so shutdown bounds rollback teardown too)**
+so each dependent releases its upstream `ServiceHandle<B>` leases
+before `B` stops, leaving `RegistryState.committed` and the live
 `ServingSnapshot` untouched.
 
 #### Reload sequencing
@@ -1177,7 +1181,7 @@ retained listeners) in Step 4, and post-publish retirement in Step 5.
      `retained_closure` (leaves first).
    - Any parse, cycle, depth, ordering, filter, or validator error
      aborts here before touching any runtime or backend pool.
-2. **`service_registry.prepare(validated, &topological_refs, &retained_closure).await`:**
+2. **`service_registry.prepare(validated, &topological_refs, &retained_closure, &cancel).await`:**
    - Walking `topological_refs` **leaf-first**:
      - If `startup_migration` returned `Some` and `(factory_id,
        namespace)` is not in `provisioned_namespaces`, fail with
@@ -1200,8 +1204,9 @@ retained listeners) in Step 4, and post-publish retirement in Step 5.
        `live + draining_instances >= max_overlapping_instances`, fail
        with transient `ServiceError::OverlapLimit`.
      - `Unchanged` reuses the existing `Arc<ErasedService>` with the
-       new `ServicePolicy`; `Restart` (or newly referenced) calls
-       `create` under `startup_deadline` with a `ServiceCtx` carrying
+       new `ServicePolicy`; `Restart` (or newly referenced) races
+       `create` against `startup_deadline` and `cancel.cancelled()`
+       (`Err(ServiceError::Cancelled)`) with a `ServiceCtx` carrying
        the already-prepared `ServiceHandle<B>`s of its declared
        dependencies.
 3. **Activate:** bind every recorded `ErasedRef` in each
@@ -1209,9 +1214,11 @@ retained listeners) in Step 4, and post-publish retirement in Step 5.
    `ServiceRef<T>`'s `OnceLock` with a `ServiceHandle<T>` carrying its
    `ServiceLease` (if any binder fails, dropping the aborted
    `PreparedPipeline` releases already-acquired leases via RAII).
-4. **Publish:** store the new `ServingSnapshot` into
-   `ArcSwap<ServingSnapshot>` atomically and refresh watched
-   `referenced_files` (filter documents + service `referenced_files`).
+4. **Publish:** if the shutdown publish fence is not set, store the
+   new `ServingSnapshot` into `ArcSwap<ServingSnapshot>` atomically
+   and refresh watched `referenced_files` (filter documents + service
+   `referenced_files`); if shutdown has begun, abort and roll back
+   `prepared` without overwriting `ServingSnapshot::empty`.
 5. **Commit and retire:** call
    `service_registry.commit_and_retire(prepared)` **after** the
    `ServingSnapshot` swap — updating `RegistryState.committed`,
@@ -1242,18 +1249,22 @@ phases cannot exceed Kubernetes `terminationGracePeriodSeconds`:
    shutdown_timeout_secs`; listener drain (`server.run_until_shutdown()`)
    runs within its share of `shutdown_deadline`.
 2. Once `run_until_shutdown()` returns, `try_run_server_with_composition`
-   cancels and joins the config-reload watcher (preventing late
-   reloads and dropping the watcher's snapshot clone), then atomically
-   stores `ServingSnapshot::empty(next_gen)` into
-   `ArcSwap<ServingSnapshot>` (and clears any `ListenerPipelines`
-   slots if backed separately). Dropping the final pipeline map
-   releases every filter, nested-pipeline, and extension
-   `ServiceLease` — including on a server that never reloaded.
-3. `ServiceRegistry::shutdown(remaining)` (`remaining =
-   shutdown_deadline.saturating_duration_since(Instant::now())`) takes
-   `committed`, marks every remaining live instance retired, and
-   awaits both those retirements and any already-running reload
-   `retire_tasks` under `shutdown_deadline`.
+   sets the shutdown publish fence, cancels the config-reload
+   watcher's `CancellationToken` (interrupting debounce or an in-flight
+   reload's `prepare` `create` immediately), and **immediately** stores
+   `ServingSnapshot::empty(next_gen)` into `ArcSwap<ServingSnapshot>`
+   without waiting on the watcher thread (`WatcherParams` holds
+   `Arc<ArcSwap<ServingSnapshot>>`, so swapping drops the live
+   snapshot's `FilterPipeline` leases right away — including on a
+   server that never reloaded — and the publish fence prevents any
+   racing reload from overwriting `empty`). It then joins the watcher
+   bounded by `shutdown_deadline` (detaching on timeout if a buggy
+   factory blocked synchronously) and computes `remaining =
+   shutdown_deadline.saturating_duration_since(Instant::now())`.
+3. `ServiceRegistry::shutdown(remaining)` takes `committed`, marks
+   every remaining live instance retired, and awaits both those
+   retirements and any in-flight reload/rollback `retire_tasks` under
+   `shutdown_deadline`.
 4. Each retire task bounds **both** `wait_drained()`
    (`timeout_at(shutdown_deadline, wait_drained())`) and
    `CleanupScope` (`cancel → drain → stop`, clamping `stop_deadline`
@@ -1945,10 +1956,12 @@ behavior change.
    dedicated runtime on Pingora) and cannot outlive rollback or
    retirement.
 10. **Single shutdown budget and snapshot release.** `ServiceRegistry`
-    lives across `run_until_shutdown()`, cancels the reload watcher
-    and swaps `ServingSnapshot::empty` to release pipeline leases, and
-    bounds both `wait_drained()` and `CleanupScope` across one
-    monotonic `shutdown_timeout_secs` deadline.
+    lives across `run_until_shutdown()`, fences reload publication,
+    cancels any in-flight reload `prepare`, swaps
+    `ServingSnapshot::empty` immediately to release pipeline leases,
+    bounds the watcher join, and bounds both `wait_drained()` and
+    `CleanupScope` across one monotonic `shutdown_timeout_secs`
+    deadline.
 11. **Compatibility, CLI parity, and fail-closed redaction.**
     Existing registration methods stay as wrappers; unified context
     covers HTTP, TCP, and `ExtensionContext`; `--validate` and
@@ -2037,13 +2050,15 @@ behavior change.
   immediately on `cancelled()` and drain before `on_stop` on both
   rollback and retirement.
 - Shutdown: `ServiceRegistry` survives across `run_until_shutdown()`
-  (with or without `config_file` / `config-reload`), cancels the
-  reload watcher and swaps `ServingSnapshot::empty` before retiring
-  services so a never-reloaded server (including an `A → B` DAG)
-  observes lease count `0` and runs `on_stop` to completion, and
-  bounds both `wait_drained()` (when a leaked handle remains held) and
-  `on_stop` within the shared `shutdown_timeout_secs` budget without
-  wedging exit.
+  (with or without `config_file` / `config-reload`), fences reload
+  publication, cancels any in-flight reload blocked in `prepare`
+  (`create`), swaps `ServingSnapshot::empty` immediately before a
+  deadline-bounded watcher join so both a never-reloaded server
+  (including an `A → B` DAG) and a server mid-reload observe lease
+  count `0` and run `on_stop` to completion, and bounds both
+  `wait_drained()` (when a leaked handle remains held) and `on_stop`
+  within the shared `shutdown_timeout_secs` budget without wedging
+  exit.
 - `ServingSnapshot` and `HealthFreshness`: `/ready` (composing cluster
   health + `gate` services), live traffic (`ListenerPipelines`), `GET
   /api/pipelines` (`pipelines` + `listener_meta`), and `GET
