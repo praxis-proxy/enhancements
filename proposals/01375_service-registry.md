@@ -547,6 +547,7 @@ impl StopError {
     pub fn reason(&self) -> ServiceReason { self.reason }
 }
 
+#[non_exhaustive]
 pub enum StopOutcome {
     Stopped,
     Failed(ServiceReason),
@@ -658,6 +659,7 @@ pub trait ServiceFactory: Send + Sync + 'static {
 
 pub enum ConfigChange { Unchanged, Restart }
 
+#[non_exhaustive]
 pub enum ServiceError {
     Config(String),
     UnknownService { name: String },
@@ -1104,6 +1106,7 @@ pub struct PreparedServiceGeneration {
     pub restarted: BTreeSet<String>,
 }
 
+#[non_exhaustive]
 pub struct ServiceSnapshot {
     pub generation: u64,
     pub services: Vec<ServiceView>,
@@ -1112,12 +1115,14 @@ pub struct ServiceSnapshot {
     pub retiring_only: Vec<RetiringServiceView>,
 }
 
+#[non_exhaustive]
 pub struct RetiringServiceView {
     pub name: String,
     pub draining_instances: usize,
     pub abandoned_instances: usize,
 }
 
+#[non_exhaustive]
 pub struct ServiceView {
     pub name: String,
     pub type_name: String,
@@ -1374,6 +1379,9 @@ visibility — all without locking `RegistryState`, cloning a
 reason alongside the separate `stale: bool` flag):
 
 ```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ServiceReason {
     BackendUnreachable,
     CredentialsRejected,
@@ -1381,6 +1389,24 @@ pub enum ServiceReason {
     Other,
 }
 ```
+
+Enum and wire stability:
+
+- **Open taxonomies (`#[non_exhaustive]`):** `ServiceReason`,
+  `StopOutcome`, `ServiceError`, and the admin view structs
+  (`ServiceSnapshot`, `ServiceView`, `RetiringServiceView`) are
+  `#[non_exhaustive]` (unit variants like
+  `ServiceReason::BackendUnreachable` remain directly constructible by
+  extension factories). Their `snake_case` `/api/services` JSON and
+  Prometheus label tokens are additive-only within a major version;
+  clients treat unrecognized reason strings as `other`.
+- **Closed domain partitions (exhaustive):** `HealthFreshness`
+  (`StateDriven | Observed(Instant) | NeverObserved`), along with
+  `ServiceHealth`, `ReadinessImpact`, and `ConfigChange`, stays
+  intentionally exhaustive so matches under workspace
+  `deny(clippy::wildcard_enum_match_arm)` never need a `_` wildcard
+  arm that could silently fail open; adding a variant requires a
+  breaking release.
 
 Metrics cover startup/provision duration and count,
 stopped-by-outcome (`stopped`, `failed` by `ServiceReason`,
