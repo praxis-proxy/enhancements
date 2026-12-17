@@ -103,7 +103,7 @@ rules:
 | Stop | Factory gets a stop context with its `stop_deadline` (bounded by the remaining process shutdown budget on exit) and reports progress, so the registry can tell a slow drain from a hung stop |
 | Validation | `--validate`/`--dump` run through `ServerComposition` to resolve service names, types, and typed configs without provisioning or constructing them; references bind at pipeline activation |
 | Admin view | Read-only, generation-tagged snapshot; no service handle and no lease |
-| Credentials | Supplied through `env_var`/file indirection (`referenced_files` watched on reload), never stored by core; `--dump` enforces a required `ServiceFactory::redact_config` plus recursive key redaction |
+| Credentials | Supplied through `env_var`/file indirection (`referenced_files` watched on reload), never stored by core; `--dump` runs `ErasedFactory::redact_erased` (`ServiceFactory::redact_config`) on the parsed config followed by structure-preserving sensitive-leaf redaction |
 | Overlap | Separate per-service retiring-only `draining_instances` (`1 + draining < max_overlapping_instances`, default 2; transient retry) and `abandoned_instances` (capped by `max_abandoned_instances`, default 1; restart-required) |
 
 Reload is rejected when any filter or pipeline extension references
@@ -199,8 +199,9 @@ tenant isolation and does not need to.
   global capacity is an external limiter concern.
 - Overhauling filter-config redaction across core. `--dump` requires
   each `ServiceFactory` to implement typed `redact_config` (backed by
-  core's recursive key redaction, extended to cover `credentials`);
-  broader filter redaction remains a separate cross-core concern.
+  a structure-preserving sensitive-leaf pass covering `credentials`
+  subtrees); broader filter redaction remains a separate cross-core
+  concern.
 
 ## Why?
 
@@ -732,7 +733,7 @@ pub(crate) trait ErasedFactory: Send + Sync + 'static {
     ) -> Result<Option<StartupMigration<'a>>, ServiceError>;
     fn create_erased<'a>(&'a self, cfg: &'a dyn Any, ctx: &'a ServiceCtx)
         -> BoxFuture<'a, Result<ErasedService, ServiceError>>;
-    fn redact_erased(&self, raw: &mut Value) -> Result<(), ServiceError>;
+    fn redact_erased(&self, cfg: &dyn Any) -> Result<Value, ServiceError>;
     fn referenced_files_erased(&self, cfg: &dyn Any) -> Vec<PathBuf>;
     fn policy_defaults_erased(&self) -> ServicePolicy;
     fn classify_erased(&self, old: &dyn Any, new: &dyn Any) -> ConfigChange;
@@ -1167,15 +1168,25 @@ reload sequencing with the exact same `ServiceFactoryRegistry`,
 - Filters, nested pipelines, `ServerComposition` extensions, and
   validators all run without activation, so no handle is bound and no
   socket is opened.
-- `--dump` is fail-closed by contract: each factory's required
-  `redact_config(&Self::Config) -> Self::Config` runs first (catching
-  factory-specific secret paths such as `credentials.file` while
-  guaranteeing at compile time that required fields like `host`,
-  `port`, and `max_connections` still serialize as a valid
-  `Self::Config`), followed by core's recursive
-  `redact_sensitive_keys` pass (extended to include `"credentials"`).
-  `EffectiveConfigDump.configuration` remains round-trippable through
-  `Config::from_yaml`.
+- `--dump` is fail-closed and single-parse, running two ordered
+  passes over the already-parsed `ErasedConfig` in
+  `ValidatedServices`:
+  1. **Typed pass (`ErasedFactory::redact_erased(&dyn Any)`):** the
+     blanket impl downcasts `cfg` to `&F::Config` (never re-parsing
+     raw YAML), calls the required `ServiceFactory::redact_config` to
+     produce a redacted `F::Config`, and serializes it to `Value`
+     alongside core-owned `type` and `policy`.
+  2. **Structure-preserving leaf pass:** core walks that serialized
+     `Value` and, whenever a key or ancestor key matches the
+     sensitive set (`SENSITIVE_FIELD_NAMES` plus `"credentials"`),
+     replaces `String` leaves with `"[REDACTED]"` while recursing
+     into `Mapping`/`Sequence` containers and preserving
+     `Bool`/`Number`/`Null` shapes rather than collapsing a nested
+     `credentials:` or `password:` struct to a scalar string.
+  The dumped `EffectiveConfigDump.configuration` therefore redacts
+  both custom paths (`credentials.file`) and nested fields
+  (`credentials.password.env_var`) while round-tripping through both
+  `Config::from_yaml` and `ServiceRegistry::validate`.
 
 #### Health, readiness, and admin
 
@@ -1404,9 +1415,10 @@ existing ceiling used for clusters and listeners).
 `type` and `policy` and deserializes the remaining mapping into
 `F::Config`. Credentials follow the existing filter convention
 (`env_var` or file indirection reported via `referenced_files`). Core
-never stores resolved secrets, and `--dump` runs each factory's
-required `redact_config` plus recursive `redact_sensitive_keys`
-(extended to include `"credentials"`).
+never stores resolved secrets, and `--dump` runs
+`ErasedFactory::redact_erased` (`ServiceFactory::redact_config`) on
+the parsed `F::Config` followed by the structure-preserving
+sensitive-leaf pass.
 
 The overlap bound is per process, not a cluster-wide guarantee.
 Plan for `max replicas (including rollout surge) ×
@@ -1730,9 +1742,11 @@ behavior change.
 11. **Compatibility, CLI parity, and fail-closed redaction.**
     Existing registration methods stay as wrappers; unified context
     covers HTTP, TCP, and `ExtensionContext`; `--validate` and
-    `--dump` share `ServerComposition`; `--dump` requires
-    `ServiceFactory::redact_config(&Config) -> Config` plus recursive
-    key redaction without breaking config round-trips.
+    `--dump` share `ServerComposition`; `--dump` runs
+    `ErasedFactory::redact_erased` (`ServiceFactory::redact_config`)
+    on `ValidatedServices` followed by structure-preserving
+    sensitive-leaf redaction so nested `credentials` structs still
+    round-trip through `Config::from_yaml` and `ServiceRegistry::validate`.
 12. **Additive rollout.** No `services:` section, no behavior change.
 13. **Dual retiring-state counters.** Per-process retiring-only
     `draining_instances` (`1 + draining >= max_overlapping_instances`
@@ -1833,10 +1847,12 @@ behavior change.
   `ServiceRef<T>`.
 - `validate_with_composition` / `dump_with_composition`: no
   provision, no connection, no migration; a dangling or wrong-typed
-  reference is rejected; `--dump` enforces required
-  `ServiceFactory::redact_config` (covering custom paths like
-  `credentials.file`) plus `redact_sensitive_keys` and round-trips
-  through `Config::from_yaml`.
+  reference is rejected; `--dump` runs `redact_erased` on
+  `ValidatedServices` followed by structure-preserving leaf
+  redaction, redacting both a custom path (`credentials.file`) and a
+  nested secret field (`credentials.password.env_var`) while
+  round-tripping through `Config::from_yaml` and
+  `ServiceRegistry::validate`.
 - `/api/services` uses fixed reason codes alongside `stale: bool` and
   never renders service config.
 - No `services:` section: behavior is identical to today.
