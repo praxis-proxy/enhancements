@@ -11,12 +11,12 @@ graduation_criteria:
   - Service lifecycle capability (health / stop) shape agreed by stakeholders
   - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders, including composed `/ready` gating
   - Provisioning contract (migration-only, namespace-keyed, idempotent, forward-only, backward-compatible) agreed
-  - Handle-owned instance lease (`ServiceHandle` RAII lease) and cleanup-scope semantics agreed
+  - Handle-owned instance lease (`ServiceHandle` RAII lease), bounded static service-to-service DAG (`MAX_SERVICE_DEPTH`), and cleanup-scope semantics agreed
   - Single-`ArcSwap` `ServingSnapshot` (`ServiceGeneration` + listener pipelines + usage) publish agreed
   - Design of the unified build context agreed (replaces `RegisteredFilterFactory` variants; HTTP + TCP + `ExtensionContext` support; server-scoped vs per-pipeline state split)
   - Service factory registration and CLI `--validate`/`--dump` parity integrated into `ServerComposition`
   - Public registration methods (`register`, `register_with_class`, `register_chain_binding*`) preserved or deprecated with a migration path
-  - Reload sequencing (resolve/plan → service prepare → pipeline activate → snapshot publish → retire, plus `referenced_files` watch) implemented and tested
+  - Reload sequencing (resolve/plan → leaf-first topological prepare with cascading `Restart` → pipeline activate → snapshot publish → reverse-topological retire, plus `referenced_files` watch) implemented and tested
   - Validation mode resolves service references without provisioning or constructing services, and `--dump` enforces required fail-closed `ServiceFactory::redact_config` while preserving effective config round-tripping
   - Per-process overlap counters (retiring-only `draining_instances` vs `abandoned_instances`) and global connection budget documented
   - Heartbeat probe freshness vs state-driven health for gate readiness agreed
@@ -58,14 +58,17 @@ A service:
 
 - Is declared by name in a top-level `services:` config section.
   Filters and pipeline extensions own their own config fields and
-  request services by name through the build context; only
-  referenced services are constructed. Services whose factory
-  declares a startup migration are provisioned for each referenced
-  backend namespace at process startup before `create` runs.
-- Survives filter-chain hot-reload when its factory-owned config is
-  unchanged (core-owned `policy` updates apply without restarting
-  the instance); a changed factory config restarts as a new
-  instance.
+  request services by name through the build context, and a service
+  may statically declare dependencies on other services (forming a
+  bounded DAG). Only transitively referenced services are
+  constructed, in leaf-first topological order; services whose
+  factory declares a startup migration are provisioned for each
+  referenced backend namespace at process startup before `create`
+  runs.
+- Survives filter-chain hot-reload when its factory-owned config and
+  its service dependencies are unchanged (core-owned `policy`
+  updates apply without restarting the instance); a changed factory
+  config or a restarted dependency restarts the instance.
 - Runs its async lifecycle (`provision`, `create`, probes, retire)
   on the host's shared serving runtime when available, or on a
   dedicated registry-owned runtime otherwise. A configurable
@@ -75,13 +78,15 @@ A service:
   state gates `/ready` (composed alongside cluster health) is a
   per-service policy, so a drain-like service can be advisory while
   a hard dependency fails readiness.
-- Is stopped when its factory config changes on reload or when no
-  pipeline or supervised task references it, once every instance
-  lease drops.
+- Is stopped when its factory config (or a dependency) changes on
+  reload or when no pipeline, task, or dependent service references
+  it, once every instance lease drops (draining dependents before
+  their dependencies).
 
 The `ServiceRegistry` maps service names to live instances,
-tracks instance leases across pipelines and tasks, and drives the
-provision / construct / stop lifecycle.
+validates the service dependency DAG, tracks instance leases across
+pipelines, tasks, and dependent services, and drives the provision /
+construct / stop lifecycle.
 
 ### Operational semantics
 
@@ -90,10 +95,11 @@ rules:
 
 | Concern | Mechanism |
 |---------|-----------|
-| Provisioning | Factories opt into `requires_startup_migration`; referenced migration-bearing namespaces are provisioned at startup (idempotent, forward-only, backward-compatible). Migration-free services need no startup provisioning and may be added or re-pointed on reload |
-| Startup failure | Unreferenced services are not dialed at startup; a referenced service that fails to provision or construct is fatal (or may start `Degraded` on lazy connect when no startup migration is required) |
+| Provisioning | Factories opt into `requires_startup_migration`; transitively referenced migration-bearing namespaces are provisioned leaf-first at startup (idempotent, forward-only, backward-compatible). Migration-free services need no startup provisioning and may be added or re-pointed on reload |
+| Dependencies | Static acyclic DAG (`MAX_SERVICE_DEPTH = 4`) declared in `validate_config` via `ServiceDeps`; cycles and depth violations fail validation; `ServiceCtx::service::<B>` hands `create` a leased `ServiceHandle<B>` |
+| Startup failure | Unreferenced services are not dialed at startup; a transitively referenced service that fails to provision or construct is fatal (or may start `Degraded` on lazy connect when no startup migration is required) |
 | Readiness | `readiness` policy: `gate` (`Degraded` or stale heartbeat fails `/ready`, composed with cluster health) or `advisory` |
-| Config change | Core updates `policy` without restarting; changing `type` always restarts; otherwise factory classifies typed `(old, new)` config as `unchanged` or `restart` |
+| Config change | Core updates `policy` without restarting; changing `type` or restarting a dependency forces `restart`; otherwise factory classifies typed `(old, new)` config as `unchanged` or `restart` |
 | Stop | Factory gets a stop context with its `stop_deadline` (bounded by the remaining process shutdown budget on exit) and reports progress, so the registry can tell a slow drain from a hung stop |
 | Validation | `--validate`/`--dump` run through `ServerComposition` to resolve service names, types, and typed configs without provisioning or constructing them; references bind at pipeline activation |
 | Admin view | Read-only, generation-tagged snapshot; no service handle and no lease |
@@ -125,9 +131,14 @@ tenant isolation and does not need to.
   migration while migration-free services remain dynamically
   reloadable.
 - Lease service instances automatically through `ServiceHandle<T>`
-  ownership, so any pipeline (including nested pipelines) or
-  supervised task holding a `ServiceRef<T>` or `ServiceHandle<T>`
-  keeps the backing instance alive across generations.
+  ownership, so any pipeline (including nested pipelines),
+  supervised task, or dependent service holding a `ServiceRef<T>` or
+  `ServiceHandle<T>` keeps the backing instance alive across
+  generations and drains in reverse dependency order.
+- Support bounded static service-to-service DAGs (`MAX_SERVICE_DEPTH
+  = 4`) so higher-level services (stores, metering sinks, flag
+  caches) can share foundational connection pools or token providers
+  without duplicating connections.
 - Give storage backends (00099) the startup, health, background
   reaper (`ServiceCtx::spawn`), and shutdown lifecycle they need so
   `praxis-ai` can retire its forked server provisioner; this is one
@@ -178,10 +189,10 @@ tenant isolation and does not need to.
   implementations. Existing core registries (`KvStoreRegistry`,
   `SessionStoreRegistry`, `SlowStartRegistry`) migrate onto this
   lifecycle later.
-- Service-to-service dependency graphs or external non-pipeline
-  consumers in this iteration; pipelines (including nested
-  pipelines) and their supervised tasks hold leases, while a
-  service's own background tasks run inside its `ServiceCtx` scope.
+- Dynamic (runtime-discovered) or cyclic service-to-service
+  dependencies, or external consumers outside pipelines and
+  services; service-to-service dependencies must be declared
+  statically in `validate_config` (acyclic, bounded depth).
 - Registry-level tenant isolation or per-route scoping. A
   service scopes its own per-user data; see Tenancy above.
 - A cluster-wide connection cap. The overlap bound is per process;
@@ -302,16 +313,19 @@ implementations live in extension crates.
 - Namespace-keyed startup provisioning for migration-bearing
   services: schema DDL never runs on a config reload, while
   migration-free services can be added or re-pointed on reload.
-- Filters and pipeline extensions own their service config fields and
-  request services via the build context; only referenced services
-  are constructed.
+- Filters, pipeline extensions, and services own their service
+  config fields; service-to-service dependencies form a statically
+  validated DAG (`MAX_SERVICE_DEPTH = 4`), and only transitively
+  referenced services are provisioned or constructed (leaf-first).
 - A typed reference (`ServiceRef<T>`) bound at pipeline activation
-  and never bound in validation mode.
+  and never bound in validation mode, plus scoped
+  `ServiceCtx::service::<B>` access for declared service
+  dependencies during `create`.
 - Handle-owned instance leases: `ServiceHandle<T>` owns a
   `ServiceLease`, so a service stops only after every referencing
-  pipeline (including nested pipelines) and task drops its reference,
-  with level-triggered drain waiting and no resurrection after
-  retirement.
+  pipeline (including nested pipelines), task, and dependent service
+  finishes (`on_stop` drops the live payload immediately so upstream
+  dependency leases release in reverse topological order).
 - A cleanup scope (`ServiceCtx::spawn`) so probes and backend-scoped
   maintenance loops (such as TTL reapers) cannot outlive rollback or
   retirement.
@@ -441,13 +455,22 @@ impl<T: Send + Sync + 'static> Service<T> {
 }
 ```
 
-The registry creates a cleanup scope per instance before `create`:
+The registry creates a cleanup scope per instance before `create`,
+carrying only the service handles that instance statically declared
+in `validate_config`:
 
 ```rust
 #[derive(Clone)]
-pub struct ServiceCtx { /* cancellation + task tracker + runtime */ }
+pub struct ServiceCtx { /* cancellation + task tracker + runtime + declared deps */ }
 
 impl ServiceCtx {
+    /// Resolve a dependency declared via `ServiceDeps::require::<B>`
+    /// in `validate_config`. Returns `Err(UndeclaredDependency)` if
+    /// `name` was not declared, keeping `--validate` and `create`
+    /// strictly consistent.
+    pub fn service<B: Send + Sync + 'static>(&self, name: &str)
+        -> Result<ServiceHandle<B>, ServiceError>;
+
     /// Start a service-scoped background task (reachability probe,
     /// TTL reaper, connection upkeep) tracked for this instance.
     pub fn spawn<F>(&self, f: F) -> JoinHandle<F::Output>
@@ -508,6 +531,19 @@ the blanket `ErasedFactory` layer after core strips `type` and
 provisioning keyed by physical backend namespace.
 
 ```rust
+/// Maximum directed path length in the service-to-service DAG,
+/// bounding sequential drain latency under `shutdown_timeout_secs`.
+pub const MAX_SERVICE_DEPTH: usize = 4;
+
+/// Collector passed to `validate_config` so a service statically
+/// declares any other services it depends on.
+pub struct ServiceDeps<'a> { /* records (name, TypeId) edges */ }
+
+impl<'a> ServiceDeps<'a> {
+    pub fn require<B: Send + Sync + 'static>(&mut self, name: &str)
+        -> Result<(), ServiceError>;
+}
+
 pub trait ServiceFactory: Send + Sync + 'static {
     type Service: Send + Sync + 'static;
     type Config: DeserializeOwned + Serialize + Send + Sync + 'static;
@@ -533,9 +569,14 @@ pub trait ServiceFactory: Send + Sync + 'static {
     fn create<'a>(&'a self, cfg: &'a Self::Config, ctx: &'a ServiceCtx)
         -> impl Future<Output = Result<Service<Self::Service>, ServiceError>> + Send + 'a;
 
-    /// Cross-field bounds beyond serde deserialization.
-    /// Side-effect-free: no connection, no migration.
-    fn validate_config(&self, _cfg: &Self::Config) -> Result<(), ServiceError> {
+    /// Cross-field bounds and static service-to-service dependencies
+    /// (`deps.require::<B>(name)`). Side-effect-free: no connection,
+    /// no migration.
+    fn validate_config(
+        &self,
+        _cfg: &Self::Config,
+        _deps: &mut ServiceDeps<'_>,
+    ) -> Result<(), ServiceError> {
         Ok(())
     }
 
@@ -558,36 +599,42 @@ pub trait ServiceFactory: Send + Sync + 'static {
 pub enum ConfigChange { Unchanged, Restart }
 ```
 
+- **Dependency DAG:** `ServiceRegistry::validate` checks every
+  `deps.require::<B>(name)` against declared `(name, TypeId)`,
+  allows shared diamond dependencies (`A → C` and `B → C`), rejects
+  cycles with the full cycle path (`a -> b -> a`), and rejects
+  directed paths longer than `MAX_SERVICE_DEPTH` (`4`).
 - **Startup:** the server resolves pipelines against
-  `ValidatedServices` first to collect the exact set of referenced
-  service names. Unreferenced services are neither provisioned nor constructed (preventing a
-  transient blip on an unused declaration from poisoning pod state).
-  For referenced services with `requires_startup_migration() == true`,
-  `provision` runs once per distinct `(factory_id, namespace_key)`
-  under `startup_deadline` before `create`.
-- **Failure policy:** a referenced service that fails `provision` or
-  `create` is fatal at startup and rejects a reload. Services with
-  `requires_startup_migration() == false` may lazy-connect and start
-  `Degraded` when their backend is temporarily unreachable.
+  `ValidatedServices` to collect direct pipeline references, then
+  expands the transitive dependency closure in **leaf-first
+  topological order**. Unreferenced services are neither provisioned
+  nor constructed (preventing a transient blip on an unused
+  declaration from poisoning pod state). For transitively referenced
+  services with `requires_startup_migration() == true`, `provision`
+  runs once per distinct `(factory_id, namespace_key)` under
+  `startup_deadline` before `create`.
+- **Failure policy:** a transitively referenced service that fails
+  `provision` or `create` is fatal at startup and rejects a reload.
+  Services with `requires_startup_migration() == false` may
+  lazy-connect and start `Degraded` when their backend is temporarily
+  unreachable.
 - **Multi-instance:** every process start is a startup. `provision`
   is serialized by a service-defined lock (e.g. a database advisory
   lock) and is idempotent, forward-only, and backward-compatible, so
   old instances keep serving. A schema newer than the binary expects
   refuses startup.
-- **Reload:** never runs `provision`. Core strips `type` and `policy`
-  and parses `Self::Config` once. If `old.factory_id !=
-  new_factory.factory_id()` (the `type` field changed, even between
-  two factories exposing the same domain type `T`), core classifies
-  the change as `Restart` without calling `classify_change`.
-  Otherwise `classify_change(&old_cfg, &new_cfg)` runs; editing
-  `policy` alone returns `Unchanged` and publishes the new
-  `ServicePolicy` without restarting the pool or resetting state.
-  Services with `requires_startup_migration() == false` may be newly
-  added or re-pointed on reload. Services with
-  `requires_startup_migration() == true` may be restarted or
-  referenced on reload only if their `(factory_id, namespace_key)` was
-  provisioned at startup; referencing an unprovisioned migration
-  namespace fails with `ServiceError::RestartRequired`.
+- **Reload:** never runs `provision`. Walking the transitive
+  `referenced` DAG **leaves-first**, core forces `Restart` if
+  `old.factory_id != new_factory.factory_id()` **or** any direct
+  service dependency is in `restarted`; otherwise
+  `classify_change(&old_cfg, &new_cfg)` runs. Editing `policy` alone
+  returns `Unchanged` and publishes the new `ServicePolicy` without
+  restarting the pool or its dependents. Services with
+  `requires_startup_migration() == false` may be newly added or
+  re-pointed on reload; services with
+  `requires_startup_migration() == true` require their
+  `(factory_id, namespace_key)` to have been provisioned at startup
+  (`ServiceError::RestartRequired` otherwise).
 - **Credentials:** rotation is service-defined. `referenced_files`
   feeds the config watcher's `PathFilter` and `composite_hash`
   (refreshed across reloads), so rotating a mounted secret or mTLS
@@ -646,7 +693,7 @@ blanket impl parses `F::Config` once at the boundary into `Box<dyn Any
 pub(crate) type ErasedConfig = Box<dyn Any + Send + Sync>;
 
 pub(crate) trait ErasedFactory: Send + Sync + 'static {
-    fn parse_and_validate_erased(&self, raw: &Value)
+    fn parse_and_validate_erased(&self, raw: &Value, deps: &mut ServiceDeps<'_>)
         -> Result<ErasedConfig, ServiceError>;
     fn requires_startup_migration(&self) -> bool;
     fn namespace_key_erased(&self, cfg: &dyn Any) -> Option<String>;
@@ -668,24 +715,30 @@ pub struct ServiceFactoryRegistry {
 ```
 
 ```rust
-pub(crate) struct ErasedService {
-    any: Arc<dyn Any + Send + Sync>, // downcast when binding a reference
+struct LivePayload {
+    any: Arc<dyn Any + Send + Sync>, // downcast when binding a handle
     probe: Arc<dyn Fn() -> (HealthSnapshot, bool) + Send + Sync>, // (snapshot, is_heartbeat)
-    stop: Box<dyn Fn(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>,
+    stop: Option<Box<dyn FnOnce(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>>,
+}
+
+pub(crate) struct ErasedService {
+    payload: Mutex<Option<LivePayload>>, // cleared when `stop` completes
     type_id: TypeId,
     type_name: &'static str,
     factory_id: &'static str,
     factory_config: ErasedConfig, // parsed F::Config; never rendered raw
+    dependencies: BTreeSet<String>,
     cleanup: CleanupScope,
     leases: LeaseTracker,
 }
 ```
 
-`erase` captures the instance in the probe and stop closures. It
-retains `factory_id` and the parsed `F::Config` for change
-classification and the concrete `TypeId` and type name for reference
-binding, while `ServicePolicy` lives on the generation entry so
-policy-only updates do not recreate `ErasedService`.
+`erase` captures `Arc<T>` inside `LivePayload`. When `on_stop`
+completes, clearing `payload` drops `Arc<T>` (and therefore any
+`ServiceHandle<B>` leases `T` held on upstream services) immediately,
+waking `B.wait_drained()` without waiting for `Arc<ErasedService>`
+metadata references to drop. `ServicePolicy` lives on `ServiceEntry`
+so policy-only updates do not recreate `ErasedService`.
 
 #### Service runtime
 
@@ -805,6 +858,13 @@ requires **no extra field on `FilterPipeline`**, **no
   `ServiceRef<T>` or `ServiceHandle<T>` automatically holds that
   `ServiceLease` for the task's entire lifetime; holding a reference
   across `.await` without a lease is impossible at compile time.
+- **Dependent services (`A → B`):** `A` obtains a `ServiceHandle<B>`
+  via `ServiceCtx::service::<B>` during `create` and stores it on
+  `A`. If both `A` and `B` retire together, `B.wait_drained()` waits
+  automatically until `A` drains traffic, finishes `A`'s
+  `CleanupScope` and `on_stop` (e.g. flushing queued records into a
+  still-open `B`), and clears `A`'s `LivePayload` — dropping
+  `ServiceHandle<B>` in exact reverse topological order.
 
 Retirement: after the new `ServingSnapshot` is published, every
 instance not reused by the new generation has `retire()` called on
@@ -862,9 +922,17 @@ pub struct ServingSnapshot {
 #### Registry API
 
 ```rust
-/// Parsed and validated per-instance configs from Step 1, reused in
+/// Parsed configs and validated dependency DAG from Step 1, reused in
 /// `provision_startup` and `prepare` without re-parsing YAML.
-pub struct ValidatedServices { /* name -> (factory_id, TypeId, ServicePolicy, ErasedConfig) */ }
+pub struct ValidatedServices {
+    /* name -> (factory_id, TypeId, ServicePolicy, ErasedConfig, deps) */
+}
+
+impl ValidatedServices {
+    /// Expand direct pipeline references across the validated DAG in
+    /// leaf-first topological order.
+    pub fn topological_closure(&self, direct: &BTreeSet<String>) -> Vec<String>;
+}
 
 struct OverlapCounts {
     draining_instances: usize,  // retiring-only; 0 at steady state
@@ -886,25 +954,26 @@ pub struct ServiceRegistry {
 }
 
 impl ServiceRegistry {
-    /// Parse and validate declared names, types, policies, and typed
-    /// `F::Config`s without provisioning or constructing instances.
+    /// Parse declared `F::Config`s, run `validate_config`, and verify
+    /// the service dependency DAG (types, no cycles, depth <= 4).
     pub fn validate(cfg: &ServicesConfig, factories: &ServiceFactoryRegistry)
         -> Result<ValidatedServices, ServiceError>;
 
-    /// Process startup, for referenced migration-bearing services.
+    /// Process startup, in leaf-first order for referenced
+    /// migration-bearing services.
     pub async fn provision_startup(
         &self,
         validated: &ValidatedServices,
-        referenced: &BTreeSet<String>,
+        topological_refs: &[String],
     ) -> Result<(), ServiceError>;
 
-    /// Reuse Unchanged, create Restart/new for `referenced`, check
-    /// `factory_id`, migration namespaces, and overlap counters.
-    /// Never provisions.
+    /// Walk `topological_refs` leaf-first: reuse Unchanged, cascade
+    /// Restart across dependents, check migration namespaces and
+    /// overlap counters. Never provisions.
     pub async fn prepare(
         &self,
         validated: ValidatedServices,
-        referenced: &BTreeSet<String>,
+        topological_refs: &[String],
     ) -> Result<PreparedServiceGeneration, ServiceError>;
 
     /// Record the committed generation after `ServingSnapshot` swaps,
@@ -917,7 +986,7 @@ impl ServiceRegistry {
 
 pub struct PreparedServiceGeneration {
     pub candidate: Arc<ServiceGeneration>,
-    newly_created: Vec<Arc<ErasedService>>, // stopped on rollback
+    newly_created: Vec<Arc<ErasedService>>, // stopped in `.rev()` order on rollback
     retired_on_commit: Vec<(String, Arc<ErasedService>)>,
     pub restarted: BTreeSet<String>,
 }
@@ -935,48 +1004,57 @@ pub struct ServiceView {
     pub policy: ServicePolicy,
     pub created_generation: u64,
     pub pipelines: BTreeSet<String>,
+    pub dependencies: BTreeSet<String>,
+    pub dependents: BTreeSet<String>,
     pub draining_instances: usize,
     pub abandoned_instances: usize,
 }
 ```
 
-If activation fails after `prepare`, dropping/aborting
-`PreparedServiceGeneration` cancels and stops `newly_created` without
-touching `RegistryState.committed` or the live `ServingSnapshot`.
+If `prepare` or activation fails partway through, aborting
+`PreparedServiceGeneration` cancels and stops `newly_created` in
+**reverse creation order (`.rev()`, dependents before leaves)** so
+each dependent releases its upstream `ServiceHandle<B>` leases before
+`B` stops, leaving `RegistryState.committed` and the live
+`ServingSnapshot` untouched.
 
 #### Reload sequencing
 
 1. **Resolve and validate (synchronous, side-effect-free):**
    - Run `ServiceRegistry::validate(services_cfg, factories)` to
-     parse every declared `F::Config` and run `validate_config`.
+     parse every declared `F::Config`, collect `ServiceDeps`, and
+     verify the dependency DAG (valid `(name, TypeId)`, acyclic,
+     depth `<= MAX_SERVICE_DEPTH`).
    - Build candidate `FilterPipeline`s, run `ServerComposition`
      `extension_factories`, and run read-only `validators` against
      the `ValidatedServices` view, collecting `PreparedPipeline`
-     binders, per-listener `usage`, and the union `referenced:
-     BTreeSet<String>`.
+     binders and per-listener `usage`.
    - Carry forward retained listeners' pipelines and `usage`; reject
      if any retained listener references a service removed by the new
-     config.
-   - Any parse, ordering, filter, or validator error aborts here
-     before touching any runtime or backend pool.
-2. **`service_registry.prepare(validated, &referenced).await`:**
-   - For each service in `referenced`: if
-     `requires_startup_migration()` is `true` and its
-     `(factory_id, namespace_key)` is not in
-     `provisioned_namespaces`, fail with
-     `ServiceError::RestartRequired`.
-   - Check `abandoned_instances >= max_abandoned_instances`
-     (`RestartRequired`).
-   - Compare `old.factory_id == new_factory.factory_id()`: a changed
-     `type` unconditionally classifies as `Restart` without calling
-     `classify_change`; otherwise call `classify_erased(&old_cfg,
-     &new_cfg)`.
-   - On `Restart` of a currently live service, check `1 +
-     draining_instances >= max_overlapping_instances`
-     (`OverlapLimit`).
-   - `Unchanged` reuses the existing `Arc<ErasedService>` with the
-     new `ServicePolicy`; `Restart` (or newly referenced) calls
-     `create` under `startup_deadline`.
+     config, then compute `topological_refs =
+     validated.topological_closure(&direct_refs)` (leaves first).
+   - Any parse, cycle, depth, ordering, filter, or validator error
+     aborts here before touching any runtime or backend pool.
+2. **`service_registry.prepare(validated, &topological_refs).await`:**
+   - Walking `topological_refs` **leaf-first**:
+     - If `requires_startup_migration()` is `true` and
+       `(factory_id, namespace_key)` is not in
+       `provisioned_namespaces`, fail with
+       `ServiceError::RestartRequired`.
+     - Check `abandoned_instances >= max_abandoned_instances`
+       (`RestartRequired`).
+     - Classify as `Restart` if `old.factory_id !=
+       new_factory.factory_id()`, **any direct dependency in
+       `ServiceDeps` is in `restarted`**, or
+       `classify_erased(&old_cfg, &new_cfg) == Restart`.
+     - On `Restart` of a currently live service, check `1 +
+       draining_instances >= max_overlapping_instances`
+       (`OverlapLimit`).
+     - `Unchanged` reuses the existing `Arc<ErasedService>` with the
+       new `ServicePolicy`; `Restart` (or newly referenced) calls
+       `create` under `startup_deadline` with a `ServiceCtx` carrying
+       the already-prepared `ServiceHandle<B>`s of its declared
+       dependencies.
 3. **Activate:** bind every recorded `ErasedRef` in each
    `PreparedPipeline` to `prepared.candidate`, populating each
    `ServiceRef<T>`'s `OnceLock` with a `ServiceHandle<T>` carrying its
@@ -1015,9 +1093,13 @@ phases cannot exceed Kubernetes `terminationGracePeriodSeconds`:
    `shutdown_deadline`.
 2. `ServiceRegistry::shutdown(remaining)` marks every live instance
    retired.
-3. Awaits `wait_drained()` and runs each cleanup scope (`cancel →
-   drain → stop`) concurrently, clamping each `stop_deadline` and any
-   `stop_progress_grace` extension to `remaining`.
+3. Each instance's retire task awaits `wait_drained()` and runs
+   `CleanupScope` (`cancel → drain → stop`), clamping each
+   `stop_deadline` and `stop_progress_grace` extension to
+   `remaining`. Because dependent services hold `ServiceHandle<B>`
+   until their own `on_stop` clears `LivePayload`, the DAG drains
+   top-down automatically (`MAX_SERVICE_DEPTH = 4` bounds sequential
+   depth).
 4. Bounds any blocking driver close; a stop that times out is
    abandoned and never wedges process exit.
 
@@ -1078,9 +1160,9 @@ current `ServingSnapshot`:
 The readiness handler and `GET /api/services` read `ServingSnapshot`
 under an `ArcSwap` load guard, copying owned values (`name`,
 `type_name`, `health`, `stale`, `policy`, `created_generation`,
-`draining_instances`, `abandoned_instances`, and referencing
-`pipelines`) without cloning a `ServiceHandle` or taking a
-`ServiceLease`.
+`draining_instances`, `abandoned_instances`, `dependencies`,
+`dependents`, and referencing `pipelines`) without cloning a
+`ServiceHandle` or taking a `ServiceLease`.
 
 `Degraded` carries a fixed reason code (preserving the underlying
 reason alongside the separate `stale: bool` flag):
@@ -1240,6 +1322,12 @@ services:
           env_var: PG_PASSWORD
       host: db.internal
       port: 5432
+    audit_sink:main:
+      type: audit_sink
+      policy:
+        readiness: advisory
+      pool: pg_pool:main
+      batch_size: 128
 
 listeners:
   - name: web
@@ -1251,6 +1339,7 @@ filter_chains:
     filters:
       - filter: db_rate_limit
         pool_service: pg_pool:main
+        audit_service: audit_sink:main
       - filter: static_response
         status: 200
 ```
@@ -1302,6 +1391,7 @@ pub struct PgPool {
 
 impl PgPool {
     pub async fn allow(&self, key: &str) -> Result<bool, PoolError> { /* ... */ }
+    pub async fn insert_audit_batch(&self, batch: &[String]) -> Result<(), PoolError> { /* ... */ }
 }
 
 pub struct PgPoolFactory;
@@ -1362,7 +1452,11 @@ impl ServiceFactory for PgPoolFactory {
         }
     }
 
-    fn validate_config(&self, cfg: &PgConfig) -> Result<(), ServiceError> {
+    fn validate_config(
+        &self,
+        cfg: &PgConfig,
+        _deps: &mut ServiceDeps<'_>,
+    ) -> Result<(), ServiceError> {
         if !(1..=MAX_POOL_CONNECTIONS).contains(&cfg.max_connections) {
             return Err(ServiceError::Config("max_connections out of bounds".into()));
         }
@@ -1389,15 +1483,81 @@ impl ServiceFactory for PgPoolFactory {
     }
 }
 
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSinkConfig {
+    pub pool: String,
+    pub batch_size: usize,
+}
+
+/// Dependent service (`audit_sink` -> `pg_pool`): holds `ServiceHandle<PgPool>`,
+/// keeping `PgPool` leased until `AuditSink`'s `on_stop` finishes its final flush.
+pub struct AuditSink {
+    pool: ServiceHandle<PgPool>,
+    pending: Mutex<Vec<String>>,
+}
+
+impl AuditSink {
+    pub fn record_denial(&self, key: String) {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).push(key);
+    }
+}
+
+pub struct AuditSinkFactory;
+
+impl ServiceFactory for AuditSinkFactory {
+    type Service = AuditSink;
+    type Config = AuditSinkConfig;
+
+    fn validate_config(
+        &self,
+        cfg: &AuditSinkConfig,
+        deps: &mut ServiceDeps<'_>,
+    ) -> Result<(), ServiceError> {
+        deps.require::<PgPool>(&cfg.pool)?;
+        if cfg.batch_size == 0 {
+            return Err(ServiceError::Config("batch_size must be >= 1".into()));
+        }
+        Ok(())
+    }
+
+    fn create<'a>(&'a self, cfg: &'a AuditSinkConfig, ctx: &'a ServiceCtx)
+        -> impl Future<Output = Result<Service<AuditSink>, ServiceError>> + Send + 'a
+    {
+        async move {
+            let pool = ctx.service::<PgPool>(&cfg.pool)?;
+            let sink = Arc::new(AuditSink { pool, pending: Mutex::new(Vec::new()) });
+            Ok(Service::new(sink).on_stop(|s, stop| Box::pin(async move {
+                stop.progress("flushing pending audit records");
+                let batch = mem::take(&mut *s.pending.lock().unwrap_or_else(PoisonError::into_inner));
+                let _ = s.pool.insert_audit_batch(&batch).await;
+                StopOutcome::Stopped // clearing LivePayload now drops `s.pool`'s lease
+            })))
+        }
+    }
+
+    fn redact_config(&self, cfg: &AuditSinkConfig) -> AuditSinkConfig { cfg.clone() }
+
+    fn policy_defaults(&self) -> ServicePolicy {
+        ServicePolicy { readiness: ReadinessImpact::Advisory, ..ServicePolicy::default() }
+    }
+
+    fn classify_change(&self, old: &AuditSinkConfig, new: &AuditSinkConfig) -> ConfigChange {
+        if old == new { ConfigChange::Unchanged } else { ConfigChange::Restart }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DbRateLimitConfig {
     pool_service: String,
+    audit_service: String,
 }
 
-/// Filter consumer: resolves `ServiceRef<PgPool>` at build time, reads it per request.
+/// Filter consumer: resolves two typed `ServiceRef`s at build time, reads them per request.
 struct DbRateLimitFilter {
     pool: ServiceRef<PgPool>,
+    audit: ServiceRef<AuditSink>,
 }
 
 impl DbRateLimitFilter {
@@ -1406,7 +1566,8 @@ impl DbRateLimitFilter {
     {
         let c: DbRateLimitConfig = parse_filter_config("db_rate_limit", cfg)?;
         let pool = ctx.reference::<PgPool>(&c.pool_service)?;
-        Ok(Box::new(Self { pool }))
+        let audit = ctx.reference::<AuditSink>(&c.audit_service)?;
+        Ok(Box::new(Self { pool, audit }))
     }
 }
 
@@ -1418,7 +1579,11 @@ impl HttpFilter for DbRateLimitFilter {
         -> Result<FilterAction, FilterError>
     {
         let pool = self.pool.get().map_err(|e| FilterError::from(e.to_string()))?;
-        if !pool.allow(client_key(ctx)).await? {
+        let key = client_key(ctx);
+        if !pool.allow(key).await? {
+            if let Ok(audit) = self.audit.get() {
+                audit.record_denial(key.to_owned());
+            }
             return Ok(FilterAction::Reject(Rejection::status(429)));
         }
         Ok(FilterAction::Continue)
@@ -1431,7 +1596,8 @@ let composition = ServerComposition::with_registry_factory(|_ctx| {
     reg.register_with_context("db_rate_limit", DbRateLimitFilter::from_config)?;
     Ok(reg)
 })
-.add_service_factory("pg_pool", PgPoolFactory);
+.add_service_factory("pg_pool", PgPoolFactory)
+.add_service_factory("audit_sink", AuditSinkFactory);
 ```
 
 #### Tenancy and reconciliation
@@ -1526,6 +1692,13 @@ behavior change.
     gateway-global connectivity and backend-scoped reaper tasks;
     00099 owns scoped tenancy, retiring `ai/server`'s forked store
     provisioner.
+15. **Bounded static service DAG.** Services declare dependencies on
+    other services via `ServiceDeps::require::<B>` in
+    `validate_config` (acyclic, `MAX_SERVICE_DEPTH = 4`).
+    `provision`/`prepare` walk leaf-first with cascading `Restart`;
+    retirement and rollback drain dependents before leaves via
+    `ServiceHandle<B>` RAII leases and immediate `LivePayload` drop
+    on `on_stop`.
 
 ### Open Questions
 
@@ -1543,9 +1716,16 @@ behavior change.
 
 ### Test Plan
 
-- Startup resolves referenced services from filters, nested pipelines,
-  and `ExtensionContext`; unreferenced declarations are neither
+- Startup resolves transitively referenced services across filters,
+  nested pipelines, `ExtensionContext`, and `ServiceDeps` in
+  leaf-first topological order; unreferenced declarations are neither
   provisioned nor constructed.
+- Service dependency DAG: shared diamond dependencies (`A → C`,
+  `B → C`) share one `Arc::ptr_eq` instance; cycles (`a -> b -> a`),
+  paths exceeding `MAX_SERVICE_DEPTH` (`4`), and undeclared
+  `ServiceCtx::service::<B>` calls are rejected; restarting `C`
+  cascades `Restart` to `A` and `B`, and retirement/rollback runs `A`
+  and `B`'s `on_stop` (against a still-live `C`) before `C` stops.
 - Migration-bearing services provision once per `(factory_id,
   namespace_key)` at startup; referencing an unprovisioned migration
   namespace on reload fails with `RestartRequired`, while adding a
