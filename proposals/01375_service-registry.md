@@ -95,7 +95,7 @@ rules:
 
 | Concern | Mechanism |
 |---------|-----------|
-| Provisioning | Factories opt into `requires_startup_migration`; transitively referenced migration-bearing namespaces are provisioned leaf-first at startup (idempotent, forward-only, backward-compatible). Migration-free services need no startup provisioning and may be added or re-pointed on reload |
+| Provisioning | Factories opt into `startup_migration(&Config)` returning `(NamespaceKey, BoxFuture)`; transitively referenced migration-bearing namespaces are provisioned leaf-first at startup (idempotent, forward-only, backward-compatible). Instances returning `None` need no startup provisioning and may be added or re-pointed on reload |
 | Dependencies | Static acyclic DAG (`MAX_SERVICE_DEPTH = 4`) declared in `validate_config` via `ServiceDeps`; cycles and depth violations fail validation; `ServiceCtx::service::<B>` hands `create` a leased `ServiceHandle<B>` |
 | Startup failure | Unreferenced services are not dialed at startup; a transitively referenced service that fails to provision or construct is fatal (or may start `Degraded` on lazy connect when no startup migration is required) |
 | Readiness | `readiness` policy: `gate` (`Degraded` or stale heartbeat fails `/ready`, composed with cluster health) or `advisory` |
@@ -544,24 +544,37 @@ impl<'a> ServiceDeps<'a> {
         -> Result<(), ServiceError>;
 }
 
+/// Non-empty physical backend identity (e.g. `host:port/db`);
+/// `NamespaceKey::new` rejects empty or whitespace-only strings.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NamespaceKey(String);
+
+impl NamespaceKey {
+    pub fn new(key: impl Into<String>) -> Result<Self, ServiceError>;
+}
+
+/// Bundles a non-empty `NamespaceKey` with the startup migration
+/// future so a factory cannot opt into migrations without supplying a
+/// per-backend key (or vice versa).
+pub struct StartupMigration<'a> {
+    pub namespace: NamespaceKey,
+    pub run: BoxFuture<'a, Result<(), ServiceError>>,
+}
+
 pub trait ServiceFactory: Send + Sync + 'static {
     type Service: Send + Sync + 'static;
     type Config: DeserializeOwned + Serialize + Send + Sync + 'static;
 
-    /// Whether this factory runs startup-only schema migrations.
-    fn requires_startup_migration(&self) -> bool { false }
-
-    /// Physical backend identity for migration tracking (e.g.
-    /// database endpoint, database name, and table/schema set).
-    fn namespace_key(&self, _cfg: &Self::Config) -> Option<String> { None }
-
-    /// Process startup only, for referenced services whose factory
-    /// requires startup migration. Idempotent, forward-only, and
-    /// backward-compatible.
-    fn provision<'a>(&'a self, _cfg: &'a Self::Config)
-        -> impl Future<Output = Result<(), ServiceError>> + Send + 'a
-    {
-        async { Ok(()) }
+    /// Startup-only schema migration for persistent backends,
+    /// returning `Ok(None)` (default) when this instance needs no
+    /// migration (e.g. HTTP pools, caches, or `sqlite::memory:`).
+    /// Idempotent, forward-only, and backward-compatible; `validate`
+    /// checks the `NamespaceKey` offline without polling `run`.
+    fn startup_migration<'a>(
+        &'a self,
+        _cfg: &'a Self::Config,
+    ) -> Result<Option<StartupMigration<'a>>, ServiceError> {
+        Ok(None)
     }
 
     /// Construct the runtime instance. Never migrates; may verify
@@ -610,30 +623,29 @@ pub enum ConfigChange { Unchanged, Restart }
   topological order**. Unreferenced services are neither provisioned
   nor constructed (preventing a transient blip on an unused
   declaration from poisoning pod state). For transitively referenced
-  services with `requires_startup_migration() == true`, `provision`
-  runs once per distinct `(factory_id, namespace_key)` under
+  services where `startup_migration(&cfg)?` returns `Some`, `run`
+  executes once per distinct `(factory_id, NamespaceKey)` under
   `startup_deadline` before `create`.
 - **Failure policy:** a transitively referenced service that fails
-  `provision` or `create` is fatal at startup and rejects a reload.
-  Services with `requires_startup_migration() == false` may
+  migration or `create` is fatal at startup and rejects a reload.
+  Services returning `Ok(None)` from `startup_migration` may
   lazy-connect and start `Degraded` when their backend is temporarily
   unreachable.
-- **Multi-instance:** every process start is a startup. `provision`
+- **Multi-instance:** every process start is a startup. Migration `run`
   is serialized by a service-defined lock (e.g. a database advisory
   lock) and is idempotent, forward-only, and backward-compatible, so
   old instances keep serving. A schema newer than the binary expects
   refuses startup.
-- **Reload:** never runs `provision`. Walking the transitive
-  `referenced` DAG **leaves-first**, core forces `Restart` if
-  `old.factory_id != new_factory.factory_id()` **or** any direct
+- **Reload:** never runs `startup_migration` futures. Walking the
+  transitive `referenced` DAG **leaves-first**, core forces `Restart`
+  if `old.factory_id != new_factory.factory_id()` **or** any direct
   service dependency is in `restarted`; otherwise
   `classify_change(&old_cfg, &new_cfg)` runs. Editing `policy` alone
   returns `Unchanged` and publishes the new `ServicePolicy` without
-  restarting the pool or its dependents. Services with
-  `requires_startup_migration() == false` may be newly added or
-  re-pointed on reload; services with
-  `requires_startup_migration() == true` require their
-  `(factory_id, namespace_key)` to have been provisioned at startup
+  restarting the pool or its dependents. Instances whose
+  `startup_migration(&cfg)?` is `None` may be newly added or
+  re-pointed on reload; instances returning `Some` require their
+  `(factory_id, NamespaceKey)` to have been provisioned at startup
   (`ServiceError::RestartRequired` otherwise).
 - **Credentials:** rotation is service-defined. `referenced_files`
   feeds the config watcher's `PathFilter` and `composite_hash`
@@ -695,10 +707,10 @@ pub(crate) type ErasedConfig = Box<dyn Any + Send + Sync>;
 pub(crate) trait ErasedFactory: Send + Sync + 'static {
     fn parse_and_validate_erased(&self, raw: &Value, deps: &mut ServiceDeps<'_>)
         -> Result<ErasedConfig, ServiceError>;
-    fn requires_startup_migration(&self) -> bool;
-    fn namespace_key_erased(&self, cfg: &dyn Any) -> Option<String>;
-    fn provision_erased<'a>(&'a self, cfg: &'a dyn Any)
-        -> BoxFuture<'a, Result<(), ServiceError>>;
+    fn startup_migration_erased<'a>(
+        &'a self,
+        cfg: &'a dyn Any,
+    ) -> Result<Option<StartupMigration<'a>>, ServiceError>;
     fn create_erased<'a>(&'a self, cfg: &'a dyn Any, ctx: &'a ServiceCtx)
         -> BoxFuture<'a, Result<ErasedService, ServiceError>>;
     fn redact_erased(&self, raw: &mut Value) -> Result<(), ServiceError>;
@@ -940,8 +952,8 @@ struct OverlapCounts {
 }
 
 struct RegistryState {
-    /// `(factory_id, namespace_key)` pairs migrated at startup.
-    provisioned_namespaces: BTreeSet<(&'static str, String)>,
+    /// `(factory_id, NamespaceKey)` pairs migrated at startup.
+    provisioned_namespaces: BTreeSet<(&'static str, NamespaceKey)>,
     /// Last committed service generation, read by serialized reloads.
     committed: Option<Arc<ServiceGeneration>>,
     overlap: BTreeMap<String, OverlapCounts>,
@@ -1022,9 +1034,10 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
 
 1. **Resolve and validate (synchronous, side-effect-free):**
    - Run `ServiceRegistry::validate(services_cfg, factories)` to
-     parse every declared `F::Config`, collect `ServiceDeps`, and
-     verify the dependency DAG (valid `(name, TypeId)`, acyclic,
-     depth `<= MAX_SERVICE_DEPTH`).
+     parse every declared `F::Config`, validate any `NamespaceKey`
+     returned by `startup_migration` (dropping `run` unpolled),
+     collect `ServiceDeps`, and verify the dependency DAG (valid
+     `(name, TypeId)`, acyclic, depth `<= MAX_SERVICE_DEPTH`).
    - Build candidate `FilterPipeline`s, run `ServerComposition`
      `extension_factories`, and run read-only `validators` against
      the `ValidatedServices` view, collecting `PreparedPipeline`
@@ -1037,9 +1050,8 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
      aborts here before touching any runtime or backend pool.
 2. **`service_registry.prepare(validated, &topological_refs).await`:**
    - Walking `topological_refs` **leaf-first**:
-     - If `requires_startup_migration()` is `true` and
-       `(factory_id, namespace_key)` is not in
-       `provisioned_namespaces`, fail with
+     - If `startup_migration` returned `Some` and `(factory_id,
+       namespace)` is not in `provisioned_namespaces`, fail with
        `ServiceError::RestartRequired`.
      - Check `abandoned_instances >= max_abandoned_instances`
        (`RestartRequired`).
@@ -1400,16 +1412,15 @@ impl ServiceFactory for PgPoolFactory {
     type Service = PgPool;
     type Config = PgConfig;
 
-    fn requires_startup_migration(&self) -> bool { true }
-
-    fn namespace_key(&self, cfg: &PgConfig) -> Option<String> {
-        Some(format!("{}:{}/{}", cfg.host, cfg.port, cfg.database))
-    }
-
-    fn provision<'a>(&'a self, cfg: &'a PgConfig)
-        -> impl Future<Output = Result<(), ServiceError>> + Send + 'a
-    {
-        run_advisory_locked_migrations(cfg)
+    fn startup_migration<'a>(
+        &'a self,
+        cfg: &'a PgConfig,
+    ) -> Result<Option<StartupMigration<'a>>, ServiceError> {
+        let namespace = NamespaceKey::new(format!("{}:{}/{}", cfg.host, cfg.port, cfg.database))?;
+        Ok(Some(StartupMigration {
+            namespace,
+            run: Box::pin(run_advisory_locked_migrations(cfg)),
+        }))
     }
 
     fn create<'a>(&'a self, cfg: &'a PgConfig, ctx: &'a ServiceCtx)
@@ -1660,10 +1671,11 @@ behavior change.
 6. **No in-place factory mutation.** Factories classify typed `(old,
    new)` configs as `unchanged` or `restart`; a restart builds a new
    instance and activates rebuilt pipelines.
-7. **Namespace-keyed migration provisioning.** Factories opt into
-   `requires_startup_migration`; startup migrates referenced
-   `(factory_id, namespace_key)` targets once and never runs DDL on
-   reload, while migration-free services remain dynamically
+7. **Namespace-keyed `StartupMigration`.** Factories opt into
+   `startup_migration(&Config)` bundling a non-empty `NamespaceKey`
+   and migration future in one value; startup migrates referenced
+   `(factory_id, NamespaceKey)` targets once and never runs DDL on
+   reload, while instances returning `None` remain dynamically
    addable/reloadable.
 8. **Single `ArcSwap<ServingSnapshot>`.** `ServiceRegistry` produces
    immutable `ServiceGeneration`s with no separate `ArcSwap`;
@@ -1726,10 +1738,13 @@ behavior change.
   `ServiceCtx::service::<B>` calls are rejected; restarting `C`
   cascades `Restart` to `A` and `B`, and retirement/rollback runs `A`
   and `B`'s `on_stop` (against a still-live `C`) before `C` stops.
-- Migration-bearing services provision once per `(factory_id,
-  namespace_key)` at startup; referencing an unprovisioned migration
+- Migration-bearing services (`StartupMigration`): two startup
+  instances of the same factory targeting distinct backends (`db_a`,
+  `db_b`) both run `startup_migration` once; two instances sharing
+  `db_a` migrate `db_a` only once; empty/whitespace `NamespaceKey` is
+  rejected in `validate`; referencing an unprovisioned `db_c`
   namespace on reload fails with `RestartRequired`, while adding a
-  migration-free service on reload succeeds.
+  migration-free instance (or `sqlite::memory:`) on reload succeeds.
 - Existing filters with a domain `service:` key (e.g.
   `aws_sigv4_sign`) work unchanged with or without a `services:`
   section.
