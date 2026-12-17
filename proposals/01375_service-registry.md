@@ -107,8 +107,8 @@ rules:
 | Overlap | Separate per-service retiring-only `draining_instances` (`1 + draining < max_overlapping_instances`, default 2; transient retry) and `abandoned_instances` (capped by `max_abandoned_instances`, default 1; restart-required) |
 
 Reload is rejected when any filter or pipeline extension references
-a service that is not declared, including a service removed by that
-reload, or when a retained listener still holds one.
+a service that is not declared, or when a retained (removed-from-YAML)
+listener holds a service that is removed or restarted by that reload.
 
 ### Tenancy
 
@@ -926,7 +926,10 @@ pub struct ServingSnapshot {
   current generation's `ServicePolicy`.
 - Retained listeners (removed from YAML while still bound) carry
   their existing `Arc<FilterPipeline>` and `usage` entries forward in
-  the new `ServingSnapshot`.
+  the new `ServingSnapshot`, and their `usage` is folded into
+  `direct_refs` so the services they hold remain live in
+  `ServiceGeneration` (active in `/ready`, visible in `/api/services`,
+  and never falsely marked draining).
 - `/ready`, traffic, and `/api/services` all load the same
   `ServingSnapshot`, so readiness cannot lead or lag traffic.
 - `ListenerPipelines` delegates to or is backed by `ServingSnapshot`.
@@ -980,12 +983,14 @@ impl ServiceRegistry {
     ) -> Result<(), ServiceError>;
 
     /// Walk `topological_refs` leaf-first: reuse Unchanged, cascade
-    /// Restart across dependents, check migration namespaces and
-    /// overlap counters. Never provisions.
+    /// Restart across dependents, reject Restart on any service in
+    /// `retained_closure` (`RestartRequired`), and check migration
+    /// namespaces and overlap counters. Never provisions.
     pub async fn prepare(
         &self,
         validated: ValidatedServices,
         topological_refs: &[String],
+        retained_closure: &BTreeSet<String>,
     ) -> Result<PreparedServiceGeneration, ServiceError>;
 
     /// Record the committed generation after `ServingSnapshot` swaps,
@@ -1042,13 +1047,17 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
      `extension_factories`, and run read-only `validators` against
      the `ValidatedServices` view, collecting `PreparedPipeline`
      binders and per-listener `usage`.
-   - Carry forward retained listeners' pipelines and `usage`; reject
-     if any retained listener references a service removed by the new
-     config, then compute `topological_refs =
-     validated.topological_closure(&direct_refs)` (leaves first).
+   - Carry forward retained listeners' pipelines and `usage` from the
+     live `ServingSnapshot`; reject with `RestartRequired` if any
+     service in `retained_refs` was removed from `services.instances`.
+   - Set `direct_refs = candidate_refs ∪ retained_refs` so services
+     held only by a retained listener stay in `ServiceGeneration`
+     (`/ready` and `/api/services`), and compute `topological_refs =
+     validated.topological_closure(&direct_refs)` plus
+     `retained_closure` (leaves first).
    - Any parse, cycle, depth, ordering, filter, or validator error
      aborts here before touching any runtime or backend pool.
-2. **`service_registry.prepare(validated, &topological_refs).await`:**
+2. **`service_registry.prepare(validated, &topological_refs, &retained_closure).await`:**
    - Walking `topological_refs` **leaf-first**:
      - If `startup_migration` returned `Some` and `(factory_id,
        namespace)` is not in `provisioned_namespaces`, fail with
@@ -1059,6 +1068,10 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
        new_factory.factory_id()`, **any direct dependency in
        `ServiceDeps` is in `restarted`**, or
        `classify_erased(&old_cfg, &new_cfg) == Restart`.
+     - If classified as `Restart` and the service is in
+       `retained_closure`, fail with `ServiceError::RestartRequired`
+       (a retained listener's `OnceLock` cannot rebind unless the
+       listener is re-declared in `listeners:`).
      - On `Restart` of a currently live service, check `1 +
        draining_instances >= max_overlapping_instances`
        (`OverlapLimit`).
@@ -1714,9 +1727,6 @@ behavior change.
 
 ### Open Questions
 
-- How should retained (removed-from-YAML) listeners interact with a
-  restarted service versus rejecting listener removal upfront when a
-  listener holds services?
 - A total bootstrap deadline across all services is deferred.
 - Which release migrates `SlowStartRegistry`, `KvStoreRegistry`, and
   `SessionStoreRegistry` onto this model?
@@ -1763,7 +1773,15 @@ behavior change.
   generation drains.
 - Removed service: `stop` runs after every handle/reference drops,
   not before.
-- Retained listener referencing a removed service rejects the reload.
+- Retained listeners: removing the last listener referencing a
+  declared service keeps that service (and its transitive
+  `ServiceDeps`) in `ServingSnapshot.services`, active in `/ready`
+  (`gate` degradation still returns `503`), visible on
+  `/api/services`, and at `draining_instances == 0`; removing or
+  restarting a service (or one of its dependencies) held by a
+  retained listener rejects the reload with `RestartRequired`, and
+  re-declaring the listener with a non-referencing chain un-retains
+  it.
 - `ServiceCtx::spawn` background tasks (probes, reapers) wake
   immediately on `cancelled()` and drain before `on_stop` on both
   rollback and retirement.
