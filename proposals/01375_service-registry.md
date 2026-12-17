@@ -12,7 +12,7 @@ graduation_criteria:
   - Startup/readiness/stop/config-change policy mechanics agreed by stakeholders, including composed `/ready` gating
   - Provisioning contract (migration-only, namespace-keyed, idempotent, forward-only, backward-compatible) agreed
   - Handle-owned instance lease (`ServiceHandle` RAII lease), bounded static service-to-service DAG (`MAX_SERVICE_DEPTH`), and cleanup-scope semantics agreed
-  - Single-`ArcSwap` `ServingSnapshot` (`ServiceGeneration` + listener pipelines + `ListenerMeta` + usage) publish agreed, superseding 00011's per-listener swap and backing `/api/pipelines` (00796)
+  - Single-`ArcSwap` `ServingSnapshot` (`ServiceGeneration` + listener pipelines + `ListenerMeta` + usage) publish agreed, replacing 00011's per-listener swap and backing `/api/pipelines` (00796)
   - Design of the unified build context agreed (replaces `RegisteredFilterFactory` variants; HTTP + TCP + `ExtensionContext` support; server-scoped vs per-pipeline state split)
   - Service factory registration, 00009 Async Pipeline Activation lifecycle mapping, and CLI `--validate`/`--dump` parity integrated into `ServerComposition`
   - Public registration methods (`register`, `register_with_class`, `register_chain_binding*`) preserved or deprecated with a migration path
@@ -72,8 +72,8 @@ A service:
   its service dependencies are unchanged (core-owned `policy`
   updates apply without restarting the instance); a changed factory
   config or a restarted dependency restarts the instance.
-- Runs its async lifecycle (`provision`, `create`, probes, retire)
-  on the host's shared serving runtime when available, or on a
+- Runs its async lifecycle (`startup_migration`, `create`, probes,
+  retire) on the host's shared serving runtime when available, or on a
   dedicated registry-owned runtime otherwise. A configurable
   deadline applies per service. A referenced service that fails to
   provision or construct is fatal at startup and rejects a reload.
@@ -488,8 +488,8 @@ pub struct ServiceCtx { /* cancellation + task tracker + runtime + declared deps
 
 impl ServiceCtx {
     /// Resolve a dependency declared via `ServiceDeps::require::<B>`
-    /// in `validate_config`. Returns `Err(UndeclaredDependency)` if
-    /// `name` was not declared, keeping `--validate` and `create`
+    /// in `validate_config`. Returns `Err(ServiceError::UndeclaredDependency { .. })`
+    /// if `name` was not declared, keeping `--validate` and `create`
     /// strictly consistent.
     pub fn service<B: Send + Sync + 'static>(&self, name: &str)
         -> Result<ServiceHandle<B>, ServiceError>;
@@ -509,7 +509,12 @@ impl ServiceCtx {
 Backend-scoped maintenance work — such as a storage backend's TTL
 reaper (one per backend instance, rather than one per listener
 pipeline) — runs through `ServiceCtx::spawn`. Rollback and retirement
-run `cancel → drain (bounded) → stop`. A factory that calls
+run `cancel → drain → stop` inside the instance's single
+`stop_deadline` window (extended once on `StopContext::progress()`
+within `stop_progress_grace`, and clamped to `shutdown_deadline` on
+exit); a spawned task that ignores cancellation and hangs in `drain`
+times out as `StopOutcome::TimedOut` and moves into
+`abandoned_instances` just like a hung `on_stop`. A factory that calls
 `tokio::spawn` directly violates the contract; its task is not
 tracked.
 
@@ -652,6 +657,18 @@ pub trait ServiceFactory: Send + Sync + 'static {
 }
 
 pub enum ConfigChange { Unchanged, Restart }
+
+pub enum ServiceError {
+    Config(String),
+    UnknownService { name: String },
+    TypeMismatch { name: String, expected: &'static str, actual: &'static str },
+    UndeclaredDependency { name: String },
+    DependencyCycle { path: Vec<String> },
+    DependencyDepthExceeded { depth: usize, max: usize },
+    StartupFailed { name: String, reason: ServiceReason },
+    OverlapLimit { name: String, max: usize },
+    RestartRequired { reason: String },
+}
 ```
 
 - **Dependency DAG:** `ServiceRegistry::validate` checks every
@@ -707,6 +724,7 @@ pub struct ServicePolicy {
     pub startup_deadline: Duration,          // default 30s
     pub stop_deadline: Duration,             // default 10s
     pub stop_progress_grace: Duration,       // default 5s
+    pub health_max_age: Duration,            // default 30s
     pub max_overlapping_instances: usize,    // default 2 (min 1)
     pub max_abandoned_instances: usize,      // default 1
 }
@@ -805,7 +823,7 @@ so policy-only updates do not recreate `ErasedService`.
 
 #### Service runtime
 
-`ServiceRuntime` runs async service work (`provision`, `create`,
+`ServiceRuntime` runs async service work (`provision_startup`, `create`,
 `ServiceCtx::spawn` probes/reapers, and retire tasks) under a task
 tracker:
 
@@ -976,15 +994,18 @@ impl ServingSnapshot {
 }
 ```
 
-- **Supersedes [00011](00011_dynamic-configuration-reloading.md)'s
+- **Replaces [00011](00011_dynamic-configuration-reloading.md)'s
   per-listener swap:** instead of `ListenerPipelines` storing
-  `HashMap<String, Arc<ArcSwap<FilterPipeline>>>` and
-  `reload_pipelines` swapping listeners in a loop, one
-  `ArcSwap<ServingSnapshot>` is the sole published serving state;
-  `ListenerPipelines` becomes a thin lock-free reader over
-  `ArcSwap<ServingSnapshot>` (with no separate per-listener `ArcSwap`
-  slots to retain a `ServiceLease` after `ServingSnapshot::empty` at
-  shutdown).
+  `HashMap<String, Arc<ArcSwap<FilterPipeline>>>` and `PingoraHttp`,
+  `HyperHttp`, and `PingoraTcp` holding per-listener
+  `Arc<ArcSwap<FilterPipeline>>` slots swapped in a loop, one
+  `ArcSwap<ServingSnapshot>` is the sole published serving state.
+  Protocol adapters register with a snapshot-backed
+  `ListenerPipelineHandle` (`Arc<ArcSwap<ServingSnapshot>>` + dense
+  listener slot, keeping per-request loads O(1) lock-free with no
+  `HashMap` hashing on the hot path and returning a static empty
+  fallback pipeline during the post-drain `ServingSnapshot::empty`
+  window while retaining zero `ServiceLease`s).
 - **Migrates [00796](00796_pipeline-info-admin-endpoint.md)'s `GET
   /api/pipelines`:** `pipelines_admin` reads both `pipelines` and
   `listener_meta` from a single `ServingSnapshot` load guard rather
@@ -1018,9 +1039,12 @@ impl ValidatedServices {
     pub fn topological_closure(&self, direct: &BTreeSet<String>) -> Vec<String>;
 }
 
-struct OverlapCounts {
-    draining_instances: usize,  // retiring-only; 0 at steady state
-    abandoned_instances: usize, // hung stops; 0 at steady state
+/// Lock-free per-service retiring/abandoned counters, updated by
+/// `commit_and_retire` and retire tasks and read by `GET /api/services`
+/// without locking `RegistryState`.
+struct OverlapTracker {
+    draining_instances: AtomicUsize,  // retiring-only; 0 at steady state
+    abandoned_instances: AtomicUsize, // hung stops; 0 at steady state
 }
 
 struct RegistryState {
@@ -1028,7 +1052,6 @@ struct RegistryState {
     provisioned_namespaces: BTreeSet<(&'static str, NamespaceKey)>,
     /// Last committed service generation, read by serialized reloads.
     committed: Option<Arc<ServiceGeneration>>,
-    overlap: BTreeMap<String, OverlapCounts>,
     /// In-flight retirement tasks from prior reloads, joined on shutdown.
     retire_tasks: JoinSet<()>,
 }
@@ -1036,6 +1059,7 @@ struct RegistryState {
 pub struct ServiceRegistry {
     runtime: ServiceRuntime,
     factories: ServiceFactoryRegistry,
+    overlap: DashMap<String, Arc<OverlapTracker>>,
     state: Mutex<RegistryState>,
 }
 
@@ -1083,6 +1107,15 @@ pub struct PreparedServiceGeneration {
 pub struct ServiceSnapshot {
     pub generation: u64,
     pub services: Vec<ServiceView>,
+    /// Removed services absent from `ServingSnapshot` that still have
+    /// `draining_instances > 0 || abandoned_instances > 0`.
+    pub retiring_only: Vec<RetiringServiceView>,
+}
+
+pub struct RetiringServiceView {
+    pub name: String,
+    pub draining_instances: usize,
+    pub abandoned_instances: usize,
 }
 
 pub struct ServiceView {
@@ -1246,8 +1279,8 @@ reload sequencing with the exact same `ServiceFactoryRegistry`,
 `FilterRegistry`, pipeline extensions, and validators as startup:
 
 - `ServiceRegistry::validate(config, factories)` parses every
-  declared `F::Config` and calls `validate_config`. It never calls
-  `provision` or `create`.
+  declared `F::Config` and calls `validate_config`. It never polls
+  `startup_migration` or calls `create`.
 - `reference::<T>(name)` checks that the name is declared and the
   `TypeId` matches, returning an unbound `ServiceRef<T>`.
 - Filters, nested pipelines, `ServerComposition` extensions, and
@@ -1325,12 +1358,17 @@ and is never served on `admin.metrics_address` (`PingoraHealthService`
 returns `404` for all `/api/*`), keeping service names, types, health,
 and dependency topology off the scrape listener.
 
-Both `/ready` and `GET /api/services` read `ServingSnapshot` under an
-`ArcSwap` load guard, copying owned values (`name`, `type_name`,
-`health`, `stale`, `policy`, `created_generation`,
-`draining_instances`, `abandoned_instances`, `dependencies`,
-`dependents`, and referencing `pipelines`) without cloning a
-`ServiceHandle` or taking a `ServiceLease`.
+`/ready` reads `ServingSnapshot` alone under an `ArcSwap` load guard
+(`policy.readiness == Gate`, `instance` health, and `is_stale`). `GET
+/api/services` combines a `ServingSnapshot` load guard
+(`generation_id`, live `ServiceEntry`s, `dependencies` / derived
+`dependents`, and referencing `pipelines`) with lock-free
+`OverlapTracker` atomic loads (`draining_instances`,
+`abandoned_instances`), emitting `retiring_only` entries for any
+removed service whose `draining_instances > 0 || abandoned_instances >
+0` so draining or hung removed instances never vanish from admin
+visibility — all without locking `RegistryState`, cloning a
+`ServiceHandle`, or taking a `ServiceLease`.
 
 `Degraded` carries a fixed reason code (preserving the underlying
 reason alongside the separate `stale: bool` flag):
@@ -1359,7 +1397,7 @@ filters, and `ServerComposition`'s `ExtensionContext`:
 ```rust
 pub struct ServerBuildContext<'a> {
     pub filters: &'a FilterRegistry,
-    pub services: ServiceBuildView<'a>, // validation or live generation
+    pub services: ServiceBuildView<'a>, // side-effect-free ValidatedServices view
     pub subrequest_client: &'a SubRequestClient,
     pub health: &'a HealthRegistry,
     pub cluster_decls: &'a ClusterDeclarations<'a>,
@@ -1386,11 +1424,8 @@ shared across branch chains, `IterativeRequestRouter` steps,
 listener.
 
 ```rust
-pub struct ServiceBuildView<'a> { mode: BuildMode<'a> }
-
-enum BuildMode<'a> {
-    Validation(&'a ValidatedServices),
-    Live(&'a ServiceGeneration),
+pub struct ServiceBuildView<'a> {
+    validated: Option<&'a ValidatedServices>, // `None` when `services:` is empty
 }
 
 impl<'a> ServiceBuildView<'a> {
@@ -1404,10 +1439,14 @@ pub(crate) struct ErasedRef {
 }
 ```
 
-Both `PipelineBuildContext` (for HTTP and TCP filter factories) and
+Every pipeline build path (startup, reload, `--validate`, and `--dump`)
+resolves against `ValidatedServices`, while Step 3 activates
+`PreparedPipeline.refs` directly against `&ServiceGeneration`. Both
+`PipelineBuildContext` (for HTTP and TCP filter factories) and
 `ExtensionContext` (for `ServerComposition` pipeline-extension
 factories, such as `00099`'s scoped store façade) expose
-`reference::<T>(name)`:
+`reference::<T>(name)`, and both `FilterError` and `CompositionError`
+implement `From<ServiceError>` so `?` propagates directly:
 
 ```rust
 impl<'a> PipelineBuildContext<'a> {
@@ -1475,6 +1514,7 @@ services:
   runtime_threads: 2
   startup_deadline: 30s
   stop_deadline: 10s
+  stop_progress_grace: 5s
   health_max_age: 30s
   max_overlapping_instances: 2
   max_abandoned_instances: 1
@@ -1491,6 +1531,7 @@ services:
           env_var: PG_PASSWORD
       host: db.internal
       port: 5432
+      database: praxis
     audit_sink:main:
       type: audit_sink
       policy:
@@ -1792,9 +1833,10 @@ Reconciliation across adjacent proposals:
 - **[00011](00011_dynamic-configuration-reloading.md) (Dynamic
   Configuration Reloading) &
   [00796](00796_pipeline-info-admin-endpoint.md) (`GET
-  /api/pipelines`):** supersedes `00011`'s per-listener
+  /api/pipelines`):** replaces `00011`'s per-listener
   `ArcSwap<FilterPipeline>` swap loop with one
-  `ArcSwap<ServingSnapshot>` backing `ListenerPipelines`, and migrates
+  `ArcSwap<ServingSnapshot>` backing `ListenerPipelines`
+  (`ListenerPipelineHandle`), and migrates
   `GET /api/pipelines` (`pipelines_admin`) onto that snapshot so
   `pipelines` and `listener_meta` never tear across listeners or
   reloads.
@@ -1864,11 +1906,11 @@ behavior change.
    `(factory_id, NamespaceKey)` targets once and never runs DDL on
    reload, while instances returning `None` remain dynamically
    addable/reloadable.
-8. **Single `ArcSwap<ServingSnapshot>` (superseding 00011 per-listener
+8. **Single `ArcSwap<ServingSnapshot>` (replacing 00011 per-listener
    swaps).** `ServiceRegistry` produces immutable `ServiceGeneration`s
    with no separate `ArcSwap`; `praxis-server` swaps one
    `ServingSnapshot` (`ServiceGeneration` + pipelines +
-   `listener_meta` + usage, backing `ListenerPipelines` and 00796's
+   `listener_meta` + usage, backing `ListenerPipelineHandle` and 00796's
    `GET /api/pipelines` under the 00009 Async Pipeline Activation
    contract) first and retires replaced instances afterward.
 9. **Cleanup scope and shared runtime.** Probes and backend-scoped
@@ -1903,9 +1945,9 @@ behavior change.
 15. **Bounded static service DAG.** Services declare dependencies on
     other services via `ServiceDeps::require::<B>` in
     `validate_config` (acyclic, `MAX_SERVICE_DEPTH = 4`).
-    `provision`/`prepare` walk leaf-first with cascading `Restart`;
-    retirement and rollback drain dependents before leaves via
-    `ServiceHandle<B>` RAII leases and immediate `LivePayload` drop
+    `provision_startup`/`prepare` walk leaf-first with cascading
+    `Restart`; retirement and rollback drain dependents before leaves
+    via `ServiceHandle<B>` RAII leases and immediate `LivePayload` drop
     on `on_stop`.
 
 ### Open Questions
@@ -2020,7 +2062,9 @@ behavior change.
   `insecure_options.allow_public_admin: true`, `421` on non-loopback
   `Host`, `405` on non-`GET`/`HEAD`, and `404` on
   `admin.metrics_address`), uses fixed `ServiceReason` codes alongside
-  `stale: bool`, never renders service config, and holds no lease;
-  `/ready` emits aggregate counts only unless `admin.verbose: true`.
+  `stale: bool`, surfaces removed services with `draining_instances >
+  0 || abandoned_instances > 0` under `retiring_only`, never renders
+  service config, and holds no lease; `/ready` emits aggregate counts
+  only unless `admin.verbose: true`.
 - No `services:` section: behavior is identical to today.
 - The test-only core service drives all of the above.
