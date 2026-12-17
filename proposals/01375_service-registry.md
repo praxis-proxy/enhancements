@@ -937,6 +937,11 @@ pub struct ServingSnapshot {
     /// service name -> listener names referencing it
     pub usage: BTreeMap<String, BTreeSet<String>>,
 }
+
+impl ServingSnapshot {
+    /// Empty snapshot stored at shutdown to release all pipeline leases.
+    pub fn empty(generation_id: u64) -> Self;
+}
 ```
 
 - One `ArcSwap<ServingSnapshot>` in `praxis-server` is the sole
@@ -952,7 +957,10 @@ pub struct ServingSnapshot {
   and never falsely marked draining).
 - `/ready`, traffic, and `/api/services` all load the same
   `ServingSnapshot`, so readiness cannot lead or lag traffic.
-- `ListenerPipelines` delegates to or is backed by `ServingSnapshot`.
+- `ListenerPipelines` delegates to `ServingSnapshot` (or clears any
+  per-listener `ArcSwap` slots alongside `ServingSnapshot::empty` at
+  shutdown) so no hidden pipeline slot retains a `ServiceLease` after
+  listeners stop.
 
 #### Registry API
 
@@ -980,6 +988,8 @@ struct RegistryState {
     /// Last committed service generation, read by serialized reloads.
     committed: Option<Arc<ServiceGeneration>>,
     overlap: BTreeMap<String, OverlapCounts>,
+    /// In-flight retirement tasks from prior reloads, joined on shutdown.
+    retire_tasks: JoinSet<()>,
 }
 
 pub struct ServiceRegistry {
@@ -1017,7 +1027,8 @@ impl ServiceRegistry {
     /// and start retirement for replaced/removed instances.
     pub fn commit_and_retire(&self, prepared: PreparedServiceGeneration);
 
-    /// Retire the committed generation on process exit within `remaining`.
+    /// Retire the committed generation and await all draining retirements
+    /// (bounding both `wait_drained` and `CleanupScope`) within `remaining`.
     pub async fn shutdown(&self, remaining: Duration);
 }
 
@@ -1134,22 +1145,41 @@ One monotonic wall-clock `shutdown_deadline` (`Instant::now() +
 shutdown_timeout_secs`) governs the entire process exit so sequential
 phases cannot exceed Kubernetes `terminationGracePeriodSeconds`:
 
-1. Signal arrives; listener drain runs within its share of
-   `shutdown_deadline`.
-2. `ServiceRegistry::shutdown(remaining)` marks every live instance
-   retired.
-3. Each instance's retire task awaits `wait_drained()` and runs
-   `CleanupScope` (`cancel → drain → stop`), clamping each
-   `stop_deadline` and `stop_progress_grace` extension to
-   `remaining`. Because dependent services hold `ServiceHandle<B>`
-   until their own `on_stop` clears `LivePayload`, the DAG drains
-   top-down automatically (`MAX_SERVICE_DEPTH = 4` bounds sequential
-   depth).
-4. Bounds any blocking driver close; a stop that times out is
-   abandoned and never wedges process exit.
+1. Signal arrives at `shutdown_deadline = Instant::now() +
+   shutdown_timeout_secs`; listener drain (`server.run_until_shutdown()`)
+   runs within its share of `shutdown_deadline`.
+2. Once `run_until_shutdown()` returns, `try_run_server_with_composition`
+   cancels and joins the config-reload watcher (preventing late
+   reloads and dropping the watcher's snapshot clone), then atomically
+   stores `ServingSnapshot::empty(next_gen)` into
+   `ArcSwap<ServingSnapshot>` (and clears any `ListenerPipelines`
+   slots if backed separately). Dropping the final pipeline map
+   releases every filter, nested-pipeline, and extension
+   `ServiceLease` — including on a server that never reloaded.
+3. `ServiceRegistry::shutdown(remaining)` (`remaining =
+   shutdown_deadline.saturating_duration_since(Instant::now())`) takes
+   `committed`, marks every remaining live instance retired, and
+   awaits both those retirements and any already-running reload
+   `retire_tasks` under `shutdown_deadline`.
+4. Each retire task bounds **both** `wait_drained()`
+   (`timeout_at(shutdown_deadline, wait_drained())`) and
+   `CleanupScope` (`cancel → drain → stop`, clamping `stop_deadline`
+   and `stop_progress_grace` extensions to `shutdown_deadline -
+   Instant::now()`). Because dependent services (`A → B`) hold
+   `ServiceHandle<B>` until `A`'s `on_stop` clears `LivePayload`,
+   releasing the listener snapshot drops `A`'s lease count to `0`
+   immediately so `A` flushes and releases `B` top-down
+   (`MAX_SERVICE_DEPTH = 4` bounds sequential depth).
+5. If `wait_drained()` itself hits `shutdown_deadline` (e.g. a leaked
+   task or a hung downstream dependent never dropped its lease) or
+   `on_stop` times out without progress, the instance records
+   `StopOutcome::TimedOut`, increments `abandoned_instances`, skips
+   `on_stop` while any lease remains live (never closing a resource
+   under an active holder), and returns at `shutdown_deadline` so a
+   hung task or driver never wedges process exit.
 
-A server that never reloaded still retires its initial generation
-through this path.
+A server that never reloaded swaps `ServingSnapshot::empty` and
+retires its initial generation through this exact path.
 
 #### Validation mode
 
@@ -1756,9 +1786,11 @@ behavior change.
    host's serving runtime handle when available (or a configurable
    dedicated runtime on Pingora) and cannot outlive rollback or
    retirement.
-10. **Single shutdown budget.** `ServiceRegistry` lives across
-    `run_until_shutdown()` and shares one monotonic
-    `shutdown_timeout_secs` deadline with listener drain.
+10. **Single shutdown budget and snapshot release.** `ServiceRegistry`
+    lives across `run_until_shutdown()`, cancels the reload watcher
+    and swaps `ServingSnapshot::empty` to release pipeline leases, and
+    bounds both `wait_drained()` and `CleanupScope` across one
+    monotonic `shutdown_timeout_secs` deadline.
 11. **Compatibility, CLI parity, and fail-closed redaction.**
     Existing registration methods stay as wrappers; unified context
     covers HTTP, TCP, and `ExtensionContext`; `--validate` and
@@ -1845,9 +1877,13 @@ behavior change.
   immediately on `cancelled()` and drain before `on_stop` on both
   rollback and retirement.
 - Shutdown: `ServiceRegistry` survives across `run_until_shutdown()`
-  (with or without `config_file` / `config-reload`) and retires the
-  committed generation within the shared `shutdown_timeout_secs`
-  budget.
+  (with or without `config_file` / `config-reload`), cancels the
+  reload watcher and swaps `ServingSnapshot::empty` before retiring
+  services so a never-reloaded server (including an `A → B` DAG)
+  observes lease count `0` and runs `on_stop` to completion, and
+  bounds both `wait_drained()` (when a leaked handle remains held) and
+  `on_stop` within the shared `shutdown_timeout_secs` budget without
+  wedging exit.
 - `ServingSnapshot`: `/ready` (composing cluster health + `gate`
   services), traffic, and `/api/services` observe one atomic
   `ArcSwap<ServingSnapshot>`; state-driven `gate` services stay ready
