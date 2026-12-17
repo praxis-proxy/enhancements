@@ -24,7 +24,7 @@ graduation_criteria:
   - Relation to 01042 (pipeline-scoped filter task supervisor) documented
   - Additive default: a config with no `services:` section behaves exactly as today, proven by test
   - A test-only service in core exercises startup, reload, drain, and stop
-  - Admin `/api/services` snapshot shape (generation-tagged, no lease) and health staleness agreed
+  - Admin `/api/services` mount/exposure policy (`admin.address` only), snapshot shape (generation-tagged, no lease), and health staleness agreed
 experimental_exempt: true
 experimental_exempt_reason: "Core infrastructure — touches filter construction, pipeline build, server bootstrap, and ServerComposition; additive by default (no services: config = no behavior change)"
 related:
@@ -102,7 +102,7 @@ rules:
 | Config change | Core updates `policy` without restarting; changing `type` or restarting a dependency forces `restart`; otherwise factory classifies typed `(old, new)` config as `unchanged` or `restart` |
 | Stop | Factory gets a stop context with its `stop_deadline` (bounded by the remaining process shutdown budget on exit) and reports progress, so the registry can tell a slow drain from a hung stop |
 | Validation | `--validate`/`--dump` run through `ServerComposition` to resolve service names, types, and typed configs without provisioning or constructing them; references bind at pipeline activation |
-| Admin view | Read-only, generation-tagged snapshot; no service handle and no lease |
+| Admin view | Read-only `GET`/`HEAD` `/api/services` on `admin.address` (loopback by default unless `insecure_options.allow_public_admin: true`, DNS-rebinding `421` `Host` guard, absent on `admin.metrics_address`); generation-tagged snapshot with no service handle and no lease |
 | Credentials | Supplied through `env_var`/file indirection (`referenced_files` watched on reload), never stored by core; `--dump` runs `ErasedFactory::redact_erased` (`ServiceFactory::redact_config`) on the parsed config followed by structure-preserving sensitive-leaf redaction |
 | Overlap | Separate per-service retiring-only `draining_instances` (`1 + draining < max_overlapping_instances`, default 2; transient retry) and `abandoned_instances` (capped by `max_abandoned_instances`, default 1; restart-required) |
 
@@ -1201,20 +1201,40 @@ Health is a cached observation, never live I/O on the probe path:
   missing initial timestamp or `now - observed_at > health_max_age`
   marks `stale = true`.
 
-`/ready` composes cluster health and gate-service health from the
-current `ServingSnapshot`:
+`/ready` (`PingoraHealthService` on `admin.metrics_address`) composes
+cluster health and gate-service health from the current
+`ServingSnapshot`:
 
 - Ready (`200`) iff cluster readiness passes **and** every referenced
   service in `ServingSnapshot` with `policy.readiness == Gate` is
   `Ready` and not `stale`.
 - Any `Degraded` or `stale` `Gate` service returns `503`.
+- Because `admin.metrics_address` may bind to non-loopback without
+  `allow_public_admin`, `/ready` follows the existing `admin.verbose`
+  topology-privacy rule: when `admin.verbose: false` (default), it
+  emits aggregate gate-service counts only (`total`, `healthy`,
+  `degraded` — never service names or types); per-service `detail` is
+  included only when `admin.verbose: true`.
 - `Advisory` services and unreferenced declarations never fail
   `/ready`. When no `Gate` service is active, `/ready` behaves
   identically to today, with no new `AdminConfig` mode enum needed.
 
-The readiness handler and `GET /api/services` read `ServingSnapshot`
-under an `ArcSwap` load guard, copying owned values (`name`,
-`type_name`, `health`, `stale`, `policy`, `created_generation`,
+`GET /api/services` (optional `?service=<name>`, `404` when unknown;
+`GET`/`HEAD` only, `405` on other methods) is mounted exclusively on
+`admin.address` via `PingoraAdminService::dispatch_admin_api` (shared
+by both Pingora and Hyper backends), alongside sibling `GET
+/api/pipelines` ([00796](00796_pipeline-info-admin-endpoint.md)). It
+inherits the existing admin surface policy — loopback bind by default
+unless `insecure_options.allow_public_admin: true`, DNS-rebinding
+`Host`-header enforcement (`421 Misdirected Request` on non-loopback
+`Host` when bound to loopback), and no new listener or auth layer —
+and is never served on `admin.metrics_address` (`PingoraHealthService`
+returns `404` for all `/api/*`), keeping service names, types, health,
+and dependency topology off the scrape listener.
+
+Both `/ready` and `GET /api/services` read `ServingSnapshot` under an
+`ArcSwap` load guard, copying owned values (`name`, `type_name`,
+`health`, `stale`, `policy`, `created_generation`,
 `draining_instances`, `abandoned_instances`, `dependencies`,
 `dependents`, and referencing `pipelines`) without cloning a
 `ServiceHandle` or taking a `ServiceLease`.
@@ -1853,7 +1873,13 @@ behavior change.
   nested secret field (`credentials.password.env_var`) while
   round-tripping through `Config::from_yaml` and
   `ServiceRegistry::validate`.
-- `/api/services` uses fixed reason codes alongside `stale: bool` and
-  never renders service config.
+- `/api/services` and `/ready` exposure boundary: `GET`/`HEAD`
+  `/api/services` (plus `?service=<name>`) is served only on
+  `admin.address` (loopback by default unless
+  `insecure_options.allow_public_admin: true`, `421` on non-loopback
+  `Host`, `405` on non-`GET`/`HEAD`, and `404` on
+  `admin.metrics_address`), uses fixed `ServiceReason` codes alongside
+  `stale: bool`, never renders service config, and holds no lease;
+  `/ready` emits aggregate counts only unless `admin.verbose: true`.
 - No `services:` section: behavior is identical to today.
 - The test-only core service drives all of the above.
