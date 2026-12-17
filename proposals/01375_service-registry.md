@@ -434,12 +434,12 @@ enum HealthModel<T> {
 pub struct Service<T: Send + Sync + 'static> {
     inner: Arc<T>,
     health: HealthModel<T>,
-    stop: Option<Arc<dyn Fn(Arc<T>, StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>>,
+    stop: Option<Box<dyn FnOnce(Arc<T>, StopContext) -> BoxFuture<'static, Result<(), StopError>> + Send + Sync>>,
 }
 
 impl<T: Send + Sync + 'static> Service<T> {
     /// Default health is state-driven Ready; default stop returns
-    /// Stopped immediately.
+    /// Ok(()) immediately.
     pub fn new(inner: Arc<T>) -> Self;
     /// State-driven health read cheaply from `&T` with no I/O;
     /// exempt from `health_max_age` so idle pods stay ready.
@@ -450,7 +450,7 @@ impl<T: Send + Sync + 'static> Service<T> {
     pub fn with_heartbeat_health<F>(self, probe: F) -> Self
     where F: Fn(&T) -> Option<(ServiceHealth, Instant)> + Send + Sync + 'static;
     pub fn on_stop<F>(self, stop: F) -> Self
-    where F: Fn(Arc<T>, StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync + 'static;
+    where F: FnOnce(Arc<T>, StopContext) -> BoxFuture<'static, Result<(), StopError>> + Send + Sync + 'static;
     pub(crate) fn erase(self) -> ErasedService;
 }
 ```
@@ -497,7 +497,11 @@ A service can reserve shutdown for the registry by exposing a domain
 type whose public API gives filters no way to close the underlying
 instance.
 
-`StopContext` carries the deadline and a progress sink:
+`StopContext` carries the deadline and a progress sink; `on_stop`
+returns `Result<(), StopError>` carrying a fixed `ServiceReason` (so
+driver errors containing credentials never leak into metrics or
+admin), and the registry's timeout wrapper maps completion into
+`StopOutcome`:
 
 ```rust
 impl StopContext {
@@ -506,8 +510,18 @@ impl StopContext {
     pub fn cancelled(&self) -> bool;
 }
 
+pub struct StopError {
+    reason: ServiceReason,
+}
+
+impl StopError {
+    pub fn new(reason: ServiceReason) -> Self { Self { reason } }
+    pub fn reason(&self) -> ServiceReason { self.reason }
+}
+
 pub enum StopOutcome {
     Stopped,
+    Failed(ServiceReason),
     TimedOut { progressed: bool },
     Cancelled,
 }
@@ -517,10 +531,15 @@ Progress is any `progress()` call; the registry records the last one.
 A stop that reports progress within `stop_progress_grace` is treated
 as still draining and is extended once (by up to another
 `stop_deadline` on reload, and clamped to the remaining wall-clock
-`shutdown_timeout_secs` budget on process exit). A stop with no
-progress in that window is treated as hung, abandoned, and moved from
-`draining_instances` into `abandoned_instances`. A hung service never
-wedges process exit.
+`shutdown_timeout_secs` budget on process exit). When `on_stop`
+returns `Err(err)`, the registry records `StopOutcome::Failed(err.reason())`
+in the `stopped-by-outcome` metric, logs a secret-free warning,
+clears `LivePayload` (releasing upstream `ServiceHandle<B>` leases),
+and decrements `draining_instances` without incrementing
+`abandoned_instances` (the future terminated rather than hanging). A
+stop with no progress in its window is treated as hung, abandoned,
+and moved from `draining_instances` into `abandoned_instances`. A
+hung service never wedges process exit.
 
 #### Provisioning and construction
 
@@ -730,7 +749,7 @@ pub struct ServiceFactoryRegistry {
 struct LivePayload {
     any: Arc<dyn Any + Send + Sync>, // downcast when binding a handle
     probe: Arc<dyn Fn() -> (HealthSnapshot, bool) + Send + Sync>, // (snapshot, is_heartbeat)
-    stop: Option<Box<dyn FnOnce(StopContext) -> BoxFuture<'static, StopOutcome> + Send + Sync>>,
+    stop: Option<Box<dyn FnOnce(StopContext) -> BoxFuture<'static, Result<(), StopError>> + Send + Sync>>,
 }
 
 pub(crate) struct ErasedService {
@@ -1202,7 +1221,8 @@ pub enum ServiceReason {
 ```
 
 Metrics cover startup/provision duration and count,
-stopped-by-outcome, reuse, restart-blocked (`overlap` vs
+stopped-by-outcome (`stopped`, `failed` by `ServiceReason`,
+`timed_out`, `cancelled`), reuse, restart-blocked (`overlap` vs
 `restart_required`), draining and abandoned instances per service,
 and current state.
 
@@ -1471,7 +1491,7 @@ impl ServiceFactory for PgPoolFactory {
                 .on_stop(|p, stop| Box::pin(async move {
                     stop.progress("closing postgres pool");
                     p.inner.close().await;
-                    StopOutcome::Stopped
+                    Ok(())
                 })))
         }
     }
@@ -1554,8 +1574,13 @@ impl ServiceFactory for AuditSinkFactory {
             Ok(Service::new(sink).on_stop(|s, stop| Box::pin(async move {
                 stop.progress("flushing pending audit records");
                 let batch = mem::take(&mut *s.pending.lock().unwrap_or_else(PoisonError::into_inner));
-                let _ = s.pool.insert_audit_batch(&batch).await;
-                StopOutcome::Stopped // clearing LivePayload now drops `s.pool`'s lease
+                if !batch.is_empty() {
+                    s.pool
+                        .insert_audit_batch(&batch)
+                        .await
+                        .map_err(|_| StopError::new(ServiceReason::BackendUnreachable))?;
+                }
+                Ok(()) // clearing LivePayload now drops `s.pool`'s lease
             })))
         }
     }
@@ -1794,11 +1819,15 @@ behavior change.
   `ArcSwap<ServingSnapshot>`; state-driven `gate` services stay ready
   across idle periods past `health_max_age`, while stale heartbeat
   probes fail `/ready`.
-- Dual retiring-state counters: `draining_instances` is `0` at steady
-  state; `1 + draining_instances >= max_overlapping_instances`
-  returns `OverlapLimit` and succeeds on watcher retry after drain; a
-  hung stop increments `abandoned_instances` and trips
-  `RestartRequired` at `max_abandoned_instances`.
+- Dual retiring-state counters and stop outcomes:
+  `draining_instances` is `0` at steady state; `1 +
+  draining_instances >= max_overlapping_instances` returns
+  `OverlapLimit` and succeeds on watcher retry after drain; an
+  `on_stop` returning `Err(StopError)` records
+  `StopOutcome::Failed(reason)` without rendering secrets, clears
+  `LivePayload`, and decrements `draining_instances` without touching
+  `abandoned_instances`; a hung stop increments `abandoned_instances`
+  and trips `RestartRequired` at `max_abandoned_instances`.
 - HTTP filters, TCP filters (including grouped TCP listeners), and
   `ServerComposition` extension factories resolve and bind
   `ServiceRef<T>`.
