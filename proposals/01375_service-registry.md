@@ -390,12 +390,30 @@ implements `Deref<Target = T>` for domain methods and exposes no
 lifecycle control.
 
 ```rust
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthFreshness {
+    /// In-process state-driven health; `health_max_age` never expires it.
+    StateDriven,
+    /// Periodic heartbeat sample recorded at this instant.
+    Observed(Instant),
+    /// Heartbeat-backed service whose probe loop has not recorded an initial sample yet.
+    NeverObserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HealthSnapshot {
     pub state: ServiceHealth,
-    /// Present for heartbeat-backed periodic probes; `None` for
-    /// state-driven health (which `health_max_age` never expires).
-    pub observed_at: Option<Instant>,
+    pub freshness: HealthFreshness,
+}
+
+impl HealthSnapshot {
+    pub fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
+        match self.freshness {
+            HealthFreshness::StateDriven => false,
+            HealthFreshness::Observed(at) => now.saturating_duration_since(at) > max_age,
+            HealthFreshness::NeverObserved => true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -425,10 +443,11 @@ health model, and the stop closure; filters never receive it.
 ```rust
 enum HealthModel<T> {
     /// Always-fresh in-process state (default `Ready`, circuit
-    /// breaker, SQLite/in-memory store); never expires on idle.
+    /// breaker, SQLite/in-memory store); maps to `HealthFreshness::StateDriven`.
     StateDriven(Arc<dyn Fn(&T) -> ServiceHealth + Send + Sync>),
-    /// Updated by a periodic `ServiceCtx::spawn` loop; `None` (no
-    /// initial sample yet) or age > `health_max_age` is stale.
+    /// Updated by a periodic `ServiceCtx::spawn` loop; `None` maps to
+    /// `Degraded(BackendUnreachable)` + `HealthFreshness::NeverObserved`
+    /// (stale) so neither `snapshot()` nor `health()` can fail open.
     Heartbeat(Arc<dyn Fn(&T) -> Option<(ServiceHealth, Instant)> + Send + Sync>),
 }
 
@@ -749,7 +768,7 @@ pub struct ServiceFactoryRegistry {
 ```rust
 struct LivePayload {
     any: Arc<dyn Any + Send + Sync>, // downcast when binding a handle
-    probe: Arc<dyn Fn() -> (HealthSnapshot, bool) + Send + Sync>, // (snapshot, is_heartbeat)
+    probe: Arc<dyn Fn() -> HealthSnapshot + Send + Sync>,
     stop: Option<Box<dyn FnOnce(StopContext) -> BoxFuture<'static, Result<(), StopError>> + Send + Sync>>,
 }
 
@@ -1220,16 +1239,24 @@ reload sequencing with the exact same `ServiceFactoryRegistry`,
 
 #### Health, readiness, and admin
 
-Health is a cached observation, never live I/O on the probe path:
+Health is a cached observation (`HealthSnapshot { state, freshness }`),
+never live I/O on the probe path, and exposes `HealthFreshness`
+directly on `ServiceHandle::snapshot()`, `ServiceRef::snapshot()`, and
+`ServiceView`:
 
 - **State-driven services** (`Service::new`, `with_state_health`)
-  read in-process state (e.g. circuit-breaker state); `observed_at`
-  is `None` and `stale` is always `false`, so idle traffic never
-  expires readiness.
+  read in-process state (e.g. circuit-breaker state); `freshness` is
+  `HealthFreshness::StateDriven` and `is_stale` (`stale`) is always
+  `false`, so idle traffic never expires readiness.
 - **Heartbeat-backed services** (`with_heartbeat_health`) update
-  `(ServiceHealth, Instant)` from a `ServiceCtx::spawn` loop; a
-  missing initial timestamp or `now - observed_at > health_max_age`
-  marks `stale = true`.
+  `(ServiceHealth, Instant)` from a `ServiceCtx::spawn` loop:
+  - `Some((state, at))` produces `HealthFreshness::Observed(at)` with
+    `stale = now.saturating_duration_since(at) > health_max_age`.
+  - `None` (no initial sample yet) produces
+    `ServiceHealth::Degraded(ServiceReason::BackendUnreachable)` and
+    `HealthFreshness::NeverObserved` (`stale = true`), so neither
+    `snapshot()` nor `health()` can fail open before the first probe
+    lands.
 
 `/ready` (`PingoraHealthService` on `admin.metrics_address`) composes
 cluster health and gate-service health from the current
@@ -1884,11 +1911,17 @@ behavior change.
   bounds both `wait_drained()` (when a leaked handle remains held) and
   `on_stop` within the shared `shutdown_timeout_secs` budget without
   wedging exit.
-- `ServingSnapshot`: `/ready` (composing cluster health + `gate`
-  services), traffic, and `/api/services` observe one atomic
-  `ArcSwap<ServingSnapshot>`; state-driven `gate` services stay ready
-  across idle periods past `health_max_age`, while stale heartbeat
-  probes fail `/ready`.
+- `ServingSnapshot` and `HealthFreshness`: `/ready` (composing cluster
+  health + `gate` services), traffic, and `/api/services` observe one
+  atomic `ArcSwap<ServingSnapshot>`; state-driven `gate` services
+  report `HealthFreshness::StateDriven` (`is_stale == false`) and stay
+  ready across idle periods past `health_max_age`; a heartbeat service
+  whose probe loop has not yet produced a sample reports
+  `HealthFreshness::NeverObserved`, `is_stale == true`, and
+  `Degraded(BackendUnreachable)` on both `ServiceHandle` and `/ready`
+  (`503` when `gate`) until its first `Observed(Instant)` sample, and
+  aged `Observed` samples past `health_max_age` mark `stale = true`
+  and fail `/ready`.
 - Dual retiring-state counters and stop outcomes:
   `draining_instances` is `0` at steady state; `1 +
   draining_instances >= max_overlapping_instances` returns
