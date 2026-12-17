@@ -104,7 +104,7 @@ rules:
 | Validation | `--validate`/`--dump` run through `ServerComposition` to resolve service names, types, and typed configs without provisioning or constructing them; references bind at pipeline activation |
 | Admin view | Read-only `GET`/`HEAD` `/api/services` on `admin.address` (loopback by default unless `insecure_options.allow_public_admin: true`, DNS-rebinding `421` `Host` guard, absent on `admin.metrics_address`); generation-tagged snapshot with no service handle and no lease |
 | Credentials | Supplied through `env_var`/file indirection (`referenced_files` watched on reload), never stored by core; `--dump` runs `ErasedFactory::redact_erased` (`ServiceFactory::redact_config`) on the parsed config followed by structure-preserving sensitive-leaf redaction |
-| Overlap | Separate per-service retiring-only `draining_instances` (`1 + draining < max_overlapping_instances`, default 2; transient retry) and `abandoned_instances` (capped by `max_abandoned_instances`, default 1; restart-required) |
+| Overlap | `max_overlapping_instances >= 1` (default 2): restarting a live instance at `max == 1` returns non-retryable `RestartRequired`; otherwise `live + draining_instances >= max_overlapping_instances` returns transient `OverlapLimit` (retried on drain), while `abandoned_instances >= max_abandoned_instances` (default 1) returns `RestartRequired` |
 
 Reload is rejected when any filter or pipeline extension references
 a service that is not declared, or when a retained (removed-from-YAML)
@@ -720,11 +720,20 @@ pub struct ServicePolicy {
   (both `0` at healthy steady state):
   - `draining_instances`: **retiring-only** instances (replaced or
     removed by an earlier reload and still waiting on leases or within
-    their stop window). Because restarting a live service adds one
-    more coexisting instance (`1` current live + `draining_instances`
-    + `1` candidate), `prepare` rejects a `Restart` when `1 +
-    draining_instances >= max_overlapping_instances` with
-    `ServiceError::OverlapLimit` (transient; retried by the watcher).
+    their stop window). `ServiceRegistry::validate` requires
+    `max_overlapping_instances >= 1` (`0` is a config error). Let
+    `live = usize::from(is_currently_live)` (`1` on `Restart` of a
+    committed service, `0` when newly or re-referenced). Because
+    replacing a live service requires `1` live + `1` candidate
+    coexisting across the `ServingSnapshot` swap, `live == 1 &&
+    max_overlapping_instances == 1` fails immediately with
+    non-retryable `ServiceError::RestartRequired` (single-instance /
+    exclusive-lock services still support `Unchanged` reloads, never
+    looping watcher retries); otherwise `live + draining_instances >=
+    max_overlapping_instances` (reachable only when
+    `draining_instances >= 1`, including re-referencing a removed
+    service that is still draining) fails with transient
+    `ServiceError::OverlapLimit` (retried by the watcher).
   - `abandoned_instances`: retired instances whose `stop` hung and
     was abandoned, capped by `max_abandoned_instances`. Reaching
     `abandoned_instances >= max_abandoned_instances` rejects the
@@ -1122,9 +1131,13 @@ each dependent releases its upstream `ServiceHandle<B>` leases before
        `retained_closure`, fail with `ServiceError::RestartRequired`
        (a retained listener's `OnceLock` cannot rebind unless the
        listener is re-declared in `listeners:`).
-     - On `Restart` of a currently live service, check `1 +
-       draining_instances >= max_overlapping_instances`
-       (`OverlapLimit`).
+     - Whenever constructing a new instance (`Restart` of a live
+       service with `live = 1`, or newly/re-referenced with `live =
+       0`): if `live == 1 && max_overlapping_instances == 1`, fail
+       with `ServiceError::RestartRequired` (atomic replacement needs
+       two coexisting instances, so retrying cannot clear it); else if
+       `live + draining_instances >= max_overlapping_instances`, fail
+       with transient `ServiceError::OverlapLimit`.
      - `Unchanged` reuses the existing `Arc<ErasedService>` with the
        new `ServicePolicy`; `Restart` (or newly referenced) calls
        `create` under `startup_deadline` with a `ServiceCtx` carrying
@@ -1827,10 +1840,12 @@ behavior change.
     sensitive-leaf redaction so nested `credentials` structs still
     round-trip through `Config::from_yaml` and `ServiceRegistry::validate`.
 12. **Additive rollout.** No `services:` section, no behavior change.
-13. **Dual retiring-state counters.** Per-process retiring-only
-    `draining_instances` (`1 + draining >= max_overlapping_instances`
-    → `OverlapLimit`, retried) is tracked separately from
-    `abandoned_instances` (`RestartRequired`).
+13. **Dual retiring-state counters and single-instance policy.**
+    `max_overlapping_instances >= 1`: restarting a live service at
+    `max == 1` fails non-retryably with `RestartRequired`; otherwise
+    retiring-only `draining_instances` (`live + draining >=
+    max_overlapping_instances` → `OverlapLimit`, retried) is tracked
+    separately from `abandoned_instances` (`RestartRequired`).
 14. **ENH-099 and `praxis-ai` convergence.** Service owns
     gateway-global connectivity and backend-scoped reaper tasks;
     00099 owns scoped tenancy, retiring `ai/server`'s forked store
@@ -1922,15 +1937,20 @@ behavior change.
   (`503` when `gate`) until its first `Observed(Instant)` sample, and
   aged `Observed` samples past `health_max_age` mark `stale = true`
   and fail `/ready`.
-- Dual retiring-state counters and stop outcomes:
-  `draining_instances` is `0` at steady state; `1 +
-  draining_instances >= max_overlapping_instances` returns
-  `OverlapLimit` and succeeds on watcher retry after drain; an
-  `on_stop` returning `Err(StopError)` records
-  `StopOutcome::Failed(reason)` without rendering secrets, clears
-  `LivePayload`, and decrements `draining_instances` without touching
-  `abandoned_instances`; a hung stop increments `abandoned_instances`
-  and trips `RestartRequired` at `max_abandoned_instances`.
+- Policy bounds, dual retiring-state counters, and stop outcomes:
+  `max_overlapping_instances = 0` fails validation; at
+  `max_overlapping_instances = 1`, `Unchanged` reloads succeed, a live
+  `Restart` fails non-retryably with `RestartRequired`, and
+  re-referencing a removed service while `draining_instances == 1`
+  returns transient `OverlapLimit`; at `max >= 2`, `draining_instances`
+  is `0` at steady state and `live + draining_instances >=
+  max_overlapping_instances` returns `OverlapLimit` and succeeds on
+  watcher retry after drain; an `on_stop` returning `Err(StopError)`
+  records `StopOutcome::Failed(reason)` without rendering secrets,
+  clears `LivePayload`, and decrements `draining_instances` without
+  touching `abandoned_instances`; a hung stop increments
+  `abandoned_instances` and trips `RestartRequired` at
+  `max_abandoned_instances`.
 - HTTP filters, TCP filters (including grouped TCP listeners), and
   `ServerComposition` extension factories resolve and bind
   `ServiceRef<T>`.
