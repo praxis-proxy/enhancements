@@ -1,13 +1,28 @@
-### What does this PR do?
+## What?
 
-### Related issue
+<!-- Summarize what changes and what stays out of scope. -->
 
-<!-- Link the issue this proposal came from -->
+## Why?
 
-### Checklist
+<!-- What problem are we solving, and who does it affect? -->
 
-- [ ] Issue link is in proposal frontmatter
-- [ ] Authors and stakeholders listed
-- [ ] Repos list includes all affected repositories
-- [ ] Graduation criteria are specific and verifiable
-- [ ] First PR contains only What? and Why? (no How?)
+## How?
+
+<!-- Explain the approach and any trade-offs reviewers should know about. -->
+
+## Related issue
+
+<!-- Add the issue number. Change "Closes" to "Refs" if the issue should
+     stay open. For a CI fix, you can instead link the failing GitHub Actions
+     job in Markdown. -->
+
+Closes #
+
+## Validation
+
+<!-- List the commands or manual checks you ran and their results.
+     Mention any checks you skipped and why. -->
+
+## Breaking changes
+
+<!-- Write "None" or describe what breaks and how users can migrate. -->
