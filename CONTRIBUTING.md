@@ -20,9 +20,11 @@ Most enhancements need no written proposal. If maintainers add
 
 1. Fork this repository and copy the [proposal template] to
    `proposals/<5-digit-issue-number>_<kebab-case-slug>.md`.
-2. Fill in the frontmatter and the **What?** and **Why?** sections. Remove
-   the **How?** section from the proposal file for the first pull request.
-3. Open a pull request here and link the original issue. Add **How?** in a
+2. Fill in the frontmatter. Use the original issue's full URL for `issue`,
+   even if the issue is in another repository.
+3. Fill in **What?** and **Why?**. Remove the **How?** section from the
+   proposal file for the first pull request.
+4. Open a pull request here and link the original issue. Add **How?** in a
    follow-up PR once you and the maintainers agree on the direction.
 
 [proposal process]: docs/process.md
