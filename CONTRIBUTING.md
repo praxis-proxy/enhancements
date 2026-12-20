@@ -1,46 +1,39 @@
 # Contributing
 
-Thank you for your interest in contributing! Start by
-reading the [development conventions]. Submissions that
-do not follow the conventions will be rejected.
+## Start with an Issue
 
-[development conventions]:
-https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md
+To suggest an enhancement, open an issue describing what you want to change
+and why. Most requests start in the affected repository. You can also use
+the [enhancement form] here.
 
-## Getting Started
+Maintainers triage the issue and assign owners. Once they mark it
+`triage/accepted`, follow the issue's project status and milestone to plan
+the work in the affected repository.
 
-1. Fork the repository and clone your fork
-2. Install pre-commit hooks: `make setup-hooks`
-3. Build and test: `make build && make test`
-4. Run every gate locally before pushing: `make all`
+[enhancement form]:
+https://github.com/praxis-proxy/enhancements/issues/new?template=enhancement.yml
 
-Requirements are listed in [docs/development.md].
+## When Maintainers Request a Proposal
 
-[docs/development.md]: docs/development.md
+Most enhancements need no written proposal. If maintainers add
+`triage/needs-proposal`, follow the [proposal process] before implementation.
 
-## Picking Up an Issue
+1. Fork this repository and copy the [proposal template] to
+   `proposals/<5-digit-issue-number>_<kebab-case-slug>.md`.
+2. Fill in the frontmatter. Use the original issue's full URL for `issue`,
+   even if the issue is in another repository.
+3. Fill in **What?** and **Why?**. Remove the **How?** section from the
+   proposal file for the first pull request.
+4. Open a pull request here and link the original issue. Add **How?** in a
+   follow-up PR once you and the maintainers agree on the direction.
 
-Only issues a maintainer has triaged (given a milestone
-and added to a project board) are open for contributors
-to take, and only at `Medium` or `Low` priority. Urgent
-and high-priority work is assigned by maintainers. If you
-self-assign something outside these rules, a bot unassigns
-it and points you back here. See [Picking Up Work] for the
-full policy.
-
-[Picking Up Work]: docs/development.md#picking-up-work
-
-## Larger Changes
-
-Features that span multiple PRs, introduce new
-architectural patterns, or affect the public interface
-go through the [proposal process].
-
-[proposal process]: https://github.com/praxis-proxy/enhancements/blob/main/docs/process.md
+[proposal process]: docs/process.md
+[proposal template]: proposals/template.md
 
 ## Pull Request Gates
 
-Follow the shared [PR conventions] when preparing a pull request.
+Read the [development conventions] and follow the shared [PR conventions]
+when preparing a pull request.
 
 - A maximum added lines count of production code (tests, docs, examples excluded)
 - A `Signed-off-by` trailer on every commit (`git commit -s`)
@@ -48,5 +41,7 @@ Follow the shared [PR conventions] when preparing a pull request.
 - Human authorship: commits authored or signed-off by tools are rejected
 - Conventional commit subjects (`type(scope): summary`, ≤72 chars)
 
+[development conventions]:
+https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md
 [PR conventions]:
 https://github.com/praxis-proxy/conventions/blob/main/docs/conventions.md#pull-request-conventions

@@ -1,5 +1,5 @@
 ---
-issue: # REQUIRED - link to the originating issue in this repo
+issue: # REQUIRED - full URL of the original issue
 status: proposed
 repos:
   - # affected repos (e.g. praxis, operator)
